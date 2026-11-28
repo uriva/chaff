@@ -231,3 +231,270 @@ Deno.test(
     );
   },
 );
+
+Deno.test(
+  "runAgent - nudges model when implicit do_nothing follows a tool_result after an interim status utterance",
+  async () => {
+    const now = Date.now();
+    const history: HistoryEvent[] = [
+      {
+        ...participantUtteranceTurn({
+          name: "user",
+          text: "Find the best frame and make a sticker.",
+        }),
+        timestamp: now - 4000,
+      },
+      {
+        ...ownUtteranceTurn("Searching for the right moment..."),
+        timestamp: now - 3000,
+      },
+      {
+        type: "tool_call",
+        id: "call-post-interim",
+        name: "test_tool",
+        parameters: {},
+        description: "Inspecting candidate frame",
+        isOwn: true,
+        timestamp: now - 2000,
+      },
+      {
+        type: "tool_result",
+        id: "res-post-interim",
+        toolCallId: "call-post-interim",
+        result: "Preview extracted at 00:01:00.",
+        isOwn: true,
+        timestamp: now - 1000,
+      },
+    ];
+
+    let turnCount = 0;
+    const fakeCallModel = (): Promise<HistoryEvent[]> => {
+      turnCount++;
+      if (turnCount === 1) {
+        return Promise.resolve([doNothingEvent()]);
+      }
+      return Promise.resolve([ownUtteranceTurn("Here is your sticker!")]);
+    };
+
+    await injectCallModel(fakeCallModel)(async () => {
+      await agentDeps(history)(runAgent)({
+        maxIterations: 10,
+        tools: [someTool],
+        prompt: "You are a helpful media assistant.",
+        timezoneIANA: "UTC",
+      });
+    })();
+
+    const ownUtterances = history.filter((e) => e.type === "own_utterance");
+    assertEquals(
+      ownUtterances.length,
+      2,
+      "Expected agent to continue and reply after being nudged on an unaddressed tool_result",
+    );
+    assertEquals(ownUtterances[1].text, "Here is your sticker!");
+    assertEquals(
+      history.filter((e) => e.type === "do_nothing").length,
+      0,
+      "Retried implicit do_nothing should not be persisted",
+    );
+  },
+);
+
+Deno.test(
+  "runAgent - nudges model when deferred tool_call started before an interim utterance completes after it",
+  async () => {
+    const now = Date.now();
+    const history: HistoryEvent[] = [
+      {
+        ...participantUtteranceTurn({
+          name: "user",
+          text: "Fetch the report.",
+        }),
+        timestamp: now - 4000,
+      },
+      {
+        type: "tool_call",
+        id: "call-deferred-1",
+        name: "test_tool",
+        parameters: {},
+        description: "Fetching report",
+        isOwn: true,
+        timestamp: now - 3000,
+      },
+      {
+        ...ownUtteranceTurn("Still fetching your report..."),
+        timestamp: now - 2000,
+      },
+      {
+        type: "tool_result",
+        id: "res-deferred-1",
+        toolCallId: "call-deferred-1",
+        result: "Report ready: Q4 revenue up 20%.",
+        isOwn: true,
+        timestamp: now - 1000,
+      },
+    ];
+
+    let turnCount = 0;
+    const fakeCallModel = (): Promise<HistoryEvent[]> => {
+      turnCount++;
+      if (turnCount === 1) {
+        return Promise.resolve([doNothingEvent()]);
+      }
+      return Promise.resolve([ownUtteranceTurn("Q4 revenue is up 20%.")]);
+    };
+
+    await injectCallModel(fakeCallModel)(async () => {
+      await agentDeps(history)(runAgent)({
+        maxIterations: 10,
+        tools: [someTool],
+        prompt: "You are a helpful assistant.",
+        timezoneIANA: "UTC",
+      });
+    })();
+
+    const ownUtterances = history.filter((e) => e.type === "own_utterance");
+    assertEquals(ownUtterances.length, 2);
+    assertEquals(ownUtterances[1].text, "Q4 revenue is up 20%.");
+  },
+);
+
+Deno.test(
+  "runAgent - allows silent wait when another deferred tool call is still pending",
+  async () => {
+    const now = Date.now();
+    const history: HistoryEvent[] = [
+      {
+        ...participantUtteranceTurn({
+          name: "user",
+          text: "Check two frames.",
+        }),
+        timestamp: now - 4000,
+      },
+      {
+        type: "tool_call",
+        id: "call-a",
+        name: "test_tool",
+        parameters: {},
+        description: "Checking frame A",
+        isOwn: true,
+        timestamp: now - 3000,
+      },
+      {
+        type: "tool_call",
+        id: "call-b",
+        name: "test_tool",
+        parameters: {},
+        description: "Checking frame B",
+        isOwn: true,
+        timestamp: now - 3000,
+      },
+      {
+        ...ownUtteranceTurn("Checking both frames now..."),
+        timestamp: now - 2000,
+      },
+      {
+        type: "tool_result",
+        id: "res-a",
+        toolCallId: "call-a",
+        result: "Frame A ready.",
+        isOwn: true,
+        timestamp: now - 1000,
+      },
+    ];
+
+    let turnCount = 0;
+    const fakeCallModel = (): Promise<HistoryEvent[]> => {
+      turnCount++;
+      return Promise.resolve([doNothingEvent()]);
+    };
+
+    await injectCallModel(fakeCallModel)(async () => {
+      await agentDeps(history)(runAgent)({
+        maxIterations: 10,
+        tools: [someTool],
+        deferredToolNames: ["test_tool"],
+        prompt: "You are a helpful assistant.",
+        timezoneIANA: "UTC",
+      });
+    })();
+
+    assertEquals(
+      turnCount,
+      1,
+      "Expected agent not to retry do_nothing while another deferred tool is still pending",
+    );
+  },
+);
+
+Deno.test(
+  "runAgent - still respects explicit do_nothing tool call after post-utterance tool_result",
+  async () => {
+    const now = Date.now();
+    const history: HistoryEvent[] = [
+      {
+        ...participantUtteranceTurn({
+          name: "user",
+          text: "Monitor and only alert me if something fails.",
+        }),
+        timestamp: now - 4000,
+      },
+      {
+        ...ownUtteranceTurn("Monitoring started."),
+        timestamp: now - 3000,
+      },
+      {
+        type: "tool_call",
+        id: "call-check",
+        name: "test_tool",
+        parameters: {},
+        description: "Checking status",
+        isOwn: true,
+        timestamp: now - 2000,
+      },
+      {
+        type: "tool_result",
+        id: "res-check",
+        toolCallId: "call-check",
+        result: "All systems healthy.",
+        isOwn: true,
+        timestamp: now - 1000,
+      },
+    ];
+
+    let turnCount = 0;
+    const fakeCallModel = (): Promise<HistoryEvent[]> => {
+      turnCount++;
+      return Promise.resolve([
+        {
+          type: "tool_call",
+          id: "call-silent",
+          name: doNothingToolName,
+          parameters: { reason: "All healthy, no alert needed." },
+          description: "Staying silent",
+          isOwn: true,
+          timestamp: Date.now(),
+        },
+      ]);
+    };
+
+    await injectCallModel(fakeCallModel)(async () => {
+      await agentDeps(history)(runAgent)({
+        maxIterations: 10,
+        tools: [someTool],
+        prompt: "You monitor systems.",
+        timezoneIANA: "UTC",
+      });
+    })();
+
+    assertEquals(
+      turnCount,
+      1,
+      "Expected explicit do_nothing tool call to exit without nudging",
+    );
+    assertEquals(
+      history.filter((e) => e.type === "own_utterance").length,
+      1,
+    );
+  },
+);

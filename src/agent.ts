@@ -65,6 +65,7 @@ import {
   decideThinkingLevelWithDecisionModel,
   isDecisionModelInjected,
   isDeferredToolWakeupHistory,
+  isLifecycleToolCallName,
   type PastToolEpisode,
 } from "./decisionModel.ts";
 import {
@@ -2439,6 +2440,58 @@ const hasUnacknowledgedUserMessage = (history: HistoryEvent[]): boolean => {
   return !history.slice(lastUserIndex + 1).some(isUserAcknowledgment);
 };
 
+const hasPendingDeferredToolResult = (history: HistoryEvent[]): boolean =>
+  currentRequestEvents(history).some(
+    (e) => e.type === "tool_result" && e.result === pendingToolResultText,
+  );
+
+const hasUnaddressedToolResult = (
+  rawHistory: HistoryEvent[],
+  normalizedHistory: HistoryEvent[],
+): boolean => {
+  if (hasPendingDeferredToolResult(normalizedHistory)) return false;
+  const lifecycleCallIds = new Set(
+    rawHistory
+      .filter(
+        (e): e is Extract<HistoryEvent, { type: "tool_call" }> =>
+          e.type === "tool_call" && isLifecycleToolCallName(e.name),
+      )
+      .map((e) => e.id),
+  );
+  const lastAckIndex = rawHistory.findLastIndex(
+    (e) => isUserAcknowledgment(e) || e.type === "do_nothing",
+  );
+  const afterAck = lastAckIndex === -1
+    ? rawHistory
+    : rawHistory.slice(lastAckIndex + 1);
+  const afterAckSubstantiveResults = afterAck.filter(
+    (e): e is ToolResult =>
+      e.type === "tool_result" &&
+      !isUserAcknowledgment(e) &&
+      !(e.toolCallId && lifecycleCallIds.has(e.toolCallId)),
+  );
+  if (empty(afterAckSubstantiveResults)) return false;
+  const lastAck = lastAckIndex === -1 ? undefined : rawHistory[lastAckIndex];
+  if (
+    !lastAck ||
+    lastAck.type === "own_utterance" ||
+    lastAck.type === "own_edit_message"
+  ) {
+    return true;
+  }
+  const afterAckCallIds = new Set(
+    afterAck
+      .filter(
+        (e): e is Extract<HistoryEvent, { type: "tool_call" }> =>
+          e.type === "tool_call" && !isLifecycleToolCallName(e.name),
+      )
+      .map((e) => e.id),
+  );
+  return afterAckSubstantiveResults.some((e) =>
+    !e.toolCallId || afterAckCallIds.has(e.toolCallId)
+  );
+};
+
 const laterUnansweredUserMessage = (
   history: HistoryEvent[],
   toolCallIndex: number,
@@ -3793,6 +3846,9 @@ const maxDoNothingRetries = 2;
 export const unansweredUserCorrectionText =
   "[SYSTEM NOTICE]: The user is waiting for a response to their message, but you have not yet sent a reply or taken action. Please proceed to answer the user's request or take the next required action now.";
 
+export const unaddressedToolResultCorrectionText =
+  `[SYSTEM NOTICE]: You just received a tool result and have not yet acted on it or replied to the user (and no background tools are pending). Please process the tool result and take the next required action or respond to the user now — or explicitly call the ${doNothingToolName} tool with a reason if no further action is needed.`;
+
 export const safetyWarningText =
   "I am sorry, but I cannot fulfill this request as it violates content safety guidelines.";
 
@@ -4245,18 +4301,27 @@ export const runAbstractAgent = (
         emit,
       );
 
+      const needsUserReply = hasUnacknowledgedUserMessage(normalizedHistory);
+      const needsToolFollowup = !needsUserReply &&
+        hasUnaddressedToolResult(history, normalizedHistory);
       if (
         emitWithDescriptions.some((e) => e.type === "do_nothing") &&
-        hasUnacknowledgedUserMessage(normalizedHistory) &&
+        (needsUserReply || needsToolFollowup) &&
         retryCounts.doNothing < maxDoNothingRetries
       ) {
         retryCounts.doNothing++;
         console.warn(
-          `[unanswered-user-gate] model chose do_nothing with unanswered user message (attempt ${retryCounts.doNothing}/${maxDoNothingRetries}); retrying with correctional thought`,
+          needsUserReply
+            ? `[unanswered-user-gate] model chose do_nothing with unanswered user message (attempt ${retryCounts.doNothing}/${maxDoNothingRetries}); retrying with correctional thought`
+            : `[unanswered-tool-gate] model chose do_nothing after unaddressed tool_result (attempt ${retryCounts.doNothing}/${maxDoNothingRetries}); retrying with correctional thought`,
         );
         ephemeralHistory = [
           ...ephemeralHistory,
-          ownThoughtTurn(unansweredUserCorrectionText),
+          ownThoughtTurn(
+            needsUserReply
+              ? unansweredUserCorrectionText
+              : unaddressedToolResultCorrectionText,
+          ),
         ];
         continue;
       }

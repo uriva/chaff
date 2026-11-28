@@ -762,7 +762,7 @@ export type PastToolEpisode = {
   eventsCount: number;
 };
 
-const isLifecycleToolCallName = (name: string): boolean =>
+export const isLifecycleToolCallName = (name: string): boolean =>
   name === "learn_skill" ||
   name === "unlearn_skill" ||
   name === setThinkingLevelToolName ||
