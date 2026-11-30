@@ -162,11 +162,112 @@ const attachmentsToContentParts = async (
   return parts;
 };
 
+const defaultReasoningPlaceholder = "[No reasoning content available]";
+
+const metadataResponseId = (metadata: unknown): string | undefined =>
+  typeof metadata === "object" &&
+    metadata !== null &&
+    "responseId" in metadata &&
+    typeof (metadata as { responseId?: unknown }).responseId === "string"
+    ? (metadata as { responseId: string }).responseId
+    : undefined;
+
+const metadataReasoningContent = (metadata: unknown): string | undefined =>
+  typeof metadata === "object" &&
+    metadata !== null &&
+    "reasoningContent" in metadata &&
+    typeof (metadata as { reasoningContent?: unknown }).reasoningContent ===
+      "string"
+    ? (metadata as { reasoningContent: string }).reasoningContent
+    : undefined;
+
+const buildThoughtTextByResponseId = (
+  events: KimiHistoryEvent[],
+): Map<string, string> =>
+  events.reduce((acc, e) => {
+    if (e.type !== "own_thought" || !e.modelMetadata) return acc;
+    const responseId = metadataResponseId(e.modelMetadata);
+    const trimmed = e.text.trim();
+    if (!responseId || !trimmed) return acc;
+    const existing = acc.get(responseId);
+    acc.set(responseId, existing ? `${existing}\n${trimmed}` : trimmed);
+    return acc;
+  }, new Map<string, string>());
+
+type TaggedMessage = {
+  msg: ChatCompletionMessageParam;
+  responseId?: string;
+};
+
+type AssistantToolCallMessage =
+  & OpenAI.Chat.Completions.ChatCompletionAssistantMessageParam
+  & { reasoning_content?: string };
+
+const isAssistantToolCallMessage = (
+  msg: ChatCompletionMessageParam,
+): msg is AssistantToolCallMessage =>
+  msg.role === "assistant" && Array.isArray(msg.tool_calls) &&
+  msg.tool_calls.length > 0;
+
+const canCoalesceToolCallMessages = (
+  prev: TaggedMessage,
+  next: TaggedMessage,
+): boolean =>
+  isAssistantToolCallMessage(prev.msg) &&
+  isAssistantToolCallMessage(next.msg) &&
+  Boolean(prev.responseId) &&
+  prev.responseId === next.responseId;
+
+const mergeReasoningContent = (
+  a: string | undefined,
+  b: string | undefined,
+): string => {
+  if (a && a !== defaultReasoningPlaceholder) return a;
+  if (b && b !== defaultReasoningPlaceholder) return b;
+  return defaultReasoningPlaceholder;
+};
+
+const coalesceParallelToolCallMessages = (
+  items: TaggedMessage[],
+): ChatCompletionMessageParam[] =>
+  items
+    .reduce<TaggedMessage[]>((acc, item) => {
+      const prev = acc.at(-1);
+      if (prev && canCoalesceToolCallMessages(prev, item)) {
+        const prevMsg = prev.msg as AssistantToolCallMessage;
+        const nextMsg = item.msg as AssistantToolCallMessage;
+        const merged: AssistantToolCallMessage = {
+          ...prevMsg,
+          tool_calls: [
+            ...(prevMsg.tool_calls ?? []),
+            ...(nextMsg.tool_calls ?? []),
+          ],
+          reasoning_content: mergeReasoningContent(
+            prevMsg.reasoning_content,
+            nextMsg.reasoning_content,
+          ),
+        };
+        return [...acc.slice(0, -1), { ...prev, msg: merged }];
+      }
+      return [...acc, item];
+    }, [])
+    .map(({ msg }) => msg);
+
+const deduplicateToolsByName = (tools: Tool<ZodType>[]): Tool<ZodType>[] => {
+  const seen = new Set<string>();
+  return tools.filter((t) => {
+    if (seen.has(t.name)) return false;
+    seen.add(t.name);
+    return true;
+  });
+};
+
 const historyEventToMessage = (
   eventById: (id: string) => KimiHistoryEvent | undefined,
+  thoughtTextByResponseId: Map<string, string>,
   timezoneIANA: string,
 ) =>
-async (e: KimiHistoryEvent): Promise<ChatCompletionMessageParam[]> => {
+async (e: KimiHistoryEvent): Promise<TaggedMessage[]> => {
   const getRefText = (onMessage: MessageId): string => {
     const msg = eventById(onMessage);
     return typeof msg === "object" && "text" in msg &&
@@ -196,10 +297,10 @@ async (e: KimiHistoryEvent): Promise<ChatCompletionMessageParam[]> => {
         type: "text",
         text: stampText(text) || "<message with attachments>",
       };
-      return [{ role: "user", content: [textPart, ...contentParts] }];
+      return [{ msg: { role: "user", content: [textPart, ...contentParts] } }];
     }
 
-    return [{ role: "user", content: stampText(text) }];
+    return [{ msg: { role: "user", content: stampText(text) } }];
   }
 
   if (e.type === "own_utterance" || e.type === "own_edit_message") {
@@ -227,35 +328,42 @@ async (e: KimiHistoryEvent): Promise<ChatCompletionMessageParam[]> => {
       ? `${text || ""}\n${attachmentDescriptions}`.trim()
       : (text || "");
 
-    return [{ role: "assistant", content: fullContent || " " }];
+    return [{ msg: { role: "assistant", content: fullContent || " " } }];
   }
 
   if (e.type === "tool_call") {
-    const metadata = e.modelMetadata as KimiMetadata | undefined;
+    const responseId = metadataResponseId(e.modelMetadata);
+    const reasoning = metadataReasoningContent(e.modelMetadata) ||
+      (responseId ? thoughtTextByResponseId.get(responseId) : undefined) ||
+      defaultReasoningPlaceholder;
     return [{
-      role: "assistant",
-      content: null,
-      tool_calls: [{
-        id: e.id,
-        type: "function",
-        function: {
-          name: e.name,
-          arguments: JSON.stringify(e.parameters),
-        },
-      }],
-      // Kimi-specific: reasoning_content is required for tool call messages in thinking mode.
-      reasoning_content: metadata?.reasoningContent ??
-        "[No reasoning content available]",
-    } as ChatCompletionMessageParam];
+      responseId,
+      msg: {
+        role: "assistant",
+        content: null,
+        tool_calls: [{
+          id: e.id,
+          type: "function",
+          function: {
+            name: e.name,
+            arguments: JSON.stringify(e.parameters ?? {}),
+          },
+        }],
+        // Kimi-specific: reasoning_content is required for tool call messages in thinking mode.
+        reasoning_content: reasoning,
+      } as ChatCompletionMessageParam,
+    }];
   }
 
   if (e.type === "tool_result") {
     return [{
-      role: "tool",
-      tool_call_id: e.toolCallId || e.id,
-      content: stampText(
-        e.result.trim() ? e.result : emptyToolOutputPlaceholder,
-      ),
+      msg: {
+        role: "tool",
+        tool_call_id: e.toolCallId || e.id,
+        content: stampText(
+          e.result.trim() ? e.result : emptyToolOutputPlaceholder,
+        ),
+      },
     }];
   }
 
@@ -269,10 +377,12 @@ async (e: KimiHistoryEvent): Promise<ChatCompletionMessageParam[]> => {
         : formatSystemNotification(e.text),
     };
     return [{
-      role: "user",
-      content: contentParts && contentParts.length > 0
-        ? [textPart, ...contentParts]
-        : [textPart],
+      msg: {
+        role: "user",
+        content: contentParts && contentParts.length > 0
+          ? [textPart, ...contentParts]
+          : [textPart],
+      },
     }];
   }
 
@@ -283,31 +393,39 @@ async (e: KimiHistoryEvent): Promise<ChatCompletionMessageParam[]> => {
       text: stampText(formatExternalEvent(e.text)),
     };
     return [{
-      role: "user",
-      content: contentParts && contentParts.length > 0
-        ? [textPart, ...contentParts]
-        : [textPart],
+      msg: {
+        role: "user",
+        content: contentParts && contentParts.length > 0
+          ? [textPart, ...contentParts]
+          : [textPart],
+      },
     }];
   }
 
   if (e.type === "own_reaction") {
     return [{
-      role: "assistant",
-      content: `You reacted ${e.reaction}`,
+      msg: {
+        role: "assistant",
+        content: `You reacted ${e.reaction}`,
+      },
     }];
   }
 
   if (e.type === "participant_reaction") {
     return [{
-      role: "user",
-      content: `${e.name} reacted ${e.reaction}`,
+      msg: {
+        role: "user",
+        content: `${e.name} reacted ${e.reaction}`,
+      },
     }];
   }
 
   if (e.type === "do_nothing") {
     return [{
-      role: "assistant",
-      content: "",
+      msg: {
+        role: "assistant",
+        content: "",
+      },
     }];
   }
 
@@ -346,28 +464,40 @@ async (events: KimiHistoryEvent[]): Promise<KimiRequestParams> => {
 
   // Filter out do_nothing events as they create empty assistant messages
   const filteredEvents = events.filter((e) => e.type !== "do_nothing");
+  const thoughtTextByResponseId = buildThoughtTextByResponseId(filteredEvents);
 
-  const contextMessages: ChatCompletionMessageParam[] = conversationContext
-    ? [{ role: "user", content: formatSystemNotification(conversationContext) }]
+  const contextMessages: TaggedMessage[] = conversationContext
+    ? [{
+      msg: {
+        role: "user",
+        content: formatSystemNotification(conversationContext),
+      },
+    }]
     : [];
 
-  const messages: ChatCompletionMessageParam[] = [
-    { role: "system", content: prompt },
+  const taggedMessages: TaggedMessage[] = [
+    { msg: { role: "system", content: prompt } },
     ...contextMessages,
     ...(await Promise.all(
-      filteredEvents.map(historyEventToMessage(eventById, timezoneIANA)),
+      filteredEvents.map(
+        historyEventToMessage(
+          eventById,
+          thoughtTextByResponseId,
+          timezoneIANA,
+        ),
+      ),
     )).flat(),
   ];
 
   const allToolCallIds = new Set(
-    messages.flatMap((msg) =>
+    taggedMessages.flatMap(({ msg }) =>
       msg.role === "assistant" && msg.tool_calls
         ? msg.tool_calls.map((tc) => tc.id)
         : []
     ),
   );
 
-  const withoutOrphanedResults = messages.filter((msg) => {
+  const withoutOrphanedResults = taggedMessages.filter(({ msg }) => {
     if (msg.role !== "tool") return true;
     if (allToolCallIds.has(msg.tool_call_id)) return true;
     console.warn(
@@ -376,19 +506,23 @@ async (events: KimiHistoryEvent[]): Promise<KimiRequestParams> => {
     return false;
   });
 
-  // Index tool messages by tool_call_id for reordering
+  // Index tool messages by tool_call_id before coalescing parallel calls from the same turn
   const toolMsgByCallId = new Map<string, ChatCompletionMessageParam>();
-  for (const msg of withoutOrphanedResults) {
+  for (const { msg } of withoutOrphanedResults) {
     if (msg.role === "tool") toolMsgByCallId.set(msg.tool_call_id, msg);
   }
+
+  const nonToolMessages = withoutOrphanedResults.filter(
+    ({ msg }) => msg.role !== "tool",
+  );
+  const coalescedMessages = coalesceParallelToolCallMessages(nonToolMessages);
 
   // Rebuild message list ensuring each assistant's tool responses
   // immediately follow it (required by OpenAI/Kimi API).
   // Tool messages placed out of order (e.g. after consecutive tool_call
   // events) are relocated; missing ones get placeholders.
   const finalMessages: ChatCompletionMessageParam[] = [];
-  for (const msg of withoutOrphanedResults) {
-    if (msg.role === "tool") continue;
+  for (const msg of coalescedMessages) {
     finalMessages.push(msg);
     if (msg.role === "assistant" && msg.tool_calls) {
       for (const tc of msg.tool_calls) {
@@ -404,17 +538,18 @@ async (events: KimiHistoryEvent[]): Promise<KimiRequestParams> => {
       }
     }
   }
-  messages.length = 0;
-  messages.push(...finalMessages);
+  const messages = finalMessages;
 
   const firstNonSystem = messages.find((m) => m.role !== "system");
   if (firstNonSystem && firstNonSystem.role !== "user") {
     messages.splice(1, 0, { role: "user", content: "<conversation started>" });
   }
 
-  const allTools = skills && skills.length > 0
-    ? [...tools, ...createSkillTools(skills)]
-    : tools;
+  const allTools = deduplicateToolsByName(
+    skills && skills.length > 0
+      ? [...tools, ...createSkillTools(skills)]
+      : tools,
+  );
 
   const req: KimiRequestParams = {
     model: kimiModelVersion,

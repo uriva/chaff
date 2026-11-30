@@ -25,7 +25,11 @@ import {
 } from "../mod.ts";
 import { injectGeminiGenerateContent } from "../src/gemini.ts";
 import { injectGeminiSdkExchange } from "../src/geminiAgent.ts";
-import { injectKimiChatCompletion, kimiModelVersion } from "../src/kimiJson.ts";
+import {
+  hasKimiToken,
+  injectKimiChatCompletion,
+  kimiModelVersion,
+} from "../src/kimiJson.ts";
 
 // When Gemini blocks a request outright (e.g. PROHIBITED_CONTENT on the prompt),
 // retrying Gemini or switching to its fallback model can never succeed: every
@@ -589,4 +593,190 @@ Deno.test("cached callModelWrapper replay of a Gemini-blocked Kimi fallback turn
   await runOnce();
   assertEquals(counts.gemini, 1);
   assertEquals(counts.kimi, 2);
+});
+
+Deno.test("mid-run Gemini safety block after parallel tool calls routes to Kimi with coalesced tool_calls and preserved Gemini thought reasoning", async () => {
+  const history: HistoryEvent[] = [
+    participantUtteranceTurn({
+      name: "user",
+      text: "Check page content and active tab, then summarize.",
+    }),
+  ];
+  const counts = { gemini: 0, kimi: 0 };
+  const capturedKimiMessages:
+    OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [];
+  const getContentTool = tool({
+    name: "get_content",
+    description: "Read current page text.",
+    parameters: z.object({ sessionId: z.string() }),
+    handler: () => Promise.resolve("Dashboard settings page loaded."),
+  });
+  const switchTabTool = tool({
+    name: "switch_tab",
+    description: "Inspect active tab.",
+    parameters: z.object({ sessionId: z.string() }),
+    handler: () => Promise.resolve("[0] Settings (active)"),
+  });
+
+  await pipe(
+    injectGeminiToken("unused-gemini-faked"),
+    injectKimiToken("unused-kimi-faked"),
+    injectMetadataStore(noopMetadataStore),
+    injectGeminiSdkExchange(() => {
+      counts.gemini++;
+      if (counts.gemini === 1) {
+        return Promise.resolve({
+          parts: [
+            {
+              thought: true,
+              text: "I should inspect both the page content and active tab.",
+            },
+            {
+              functionCall: {
+                id: "call-content-1",
+                name: "get_content",
+                args: { sessionId: "sess-1" },
+              },
+            },
+            {
+              functionCall: {
+                id: "call-tab-2",
+                name: "switch_tab",
+                args: { sessionId: "sess-1" },
+              },
+            },
+          ],
+          finishReason: "STOP",
+          usageMetadata: undefined,
+          promptBlockReason: undefined,
+        });
+      }
+      return Promise.resolve({
+        parts: [],
+        finishReason: "PROHIBITED_CONTENT",
+        usageMetadata: undefined,
+        promptBlockReason: undefined,
+      });
+    }),
+    injectKimiChatCompletion((req) => {
+      counts.kimi++;
+      capturedKimiMessages.push(...req.messages);
+      return Promise.resolve(
+        kimiStopWithReasoningResponse(
+          "The Settings tab is active and the dashboard settings page is loaded.",
+          "Both tool outputs show the Settings tab.",
+        ),
+      );
+    }),
+    injectAccessHistory(() => Promise.resolve(history)),
+    injectOutputEvent((e) => {
+      history.push(e);
+      return Promise.resolve();
+    }),
+  )(() =>
+    runAgent({
+      prompt: "You are a browser helper.",
+      tools: [getContentTool, switchTabTool],
+      timezoneIANA: "UTC",
+      maxIterations: 5,
+    })
+  )();
+
+  assertEquals(counts.gemini, 2);
+  assertEquals(counts.kimi, 1);
+
+  const assistantToolMsgs = capturedKimiMessages.filter(
+    (m): m is OpenAI.Chat.Completions.ChatCompletionAssistantMessageParam & {
+      reasoning_content?: string;
+    } =>
+      m.role === "assistant" && Array.isArray(m.tool_calls) &&
+      m.tool_calls.length > 0,
+  );
+  assertEquals(assistantToolMsgs.length, 1);
+  assertEquals(
+    assistantToolMsgs[0].tool_calls?.map((tc) => tc.function.name),
+    ["get_content", "switch_tab"],
+  );
+  assertEquals(
+    assistantToolMsgs[0].reasoning_content,
+    "I should inspect both the page content and active tab.",
+  );
+
+  const assistantIdx = capturedKimiMessages.indexOf(assistantToolMsgs[0]);
+  assertEquals(capturedKimiMessages[assistantIdx + 1]?.role, "tool");
+  assertEquals(capturedKimiMessages[assistantIdx + 2]?.role, "tool");
+
+  const utterances = history.filter((e) => e.type === "own_utterance");
+  assertEquals(utterances.length, 1);
+  assertEquals(
+    utterances[0].type === "own_utterance" && utterances[0].text,
+    "The Settings tab is active and the dashboard settings page is loaded.",
+  );
+});
+
+Deno.test("Kimi fallback errors after a Gemini safety block are logged instead of silently swallowed", async () => {
+  const history: HistoryEvent[] = [
+    participantUtteranceTurn({
+      name: "user",
+      text: "Trigger fallback error logging.",
+    }),
+  ];
+  const loggedErrors: unknown[][] = [];
+  const originalConsoleError = console.error;
+  console.error = (...args: unknown[]) => {
+    loggedErrors.push(args);
+  };
+  try {
+    await pipe(
+      injectGeminiToken("unused-gemini-faked"),
+      injectKimiToken("unused-kimi-faked"),
+      injectMetadataStore(noopMetadataStore),
+      injectGeminiSdkExchange(() =>
+        Promise.resolve({
+          parts: [],
+          finishReason: undefined,
+          usageMetadata: undefined,
+          promptBlockReason: "PROHIBITED_CONTENT",
+        })
+      ),
+      injectKimiChatCompletion(() =>
+        Promise.reject(new Error("Kimi HTTP 400: invalid message format"))
+      ),
+      injectAccessHistory(() => Promise.resolve(history)),
+      injectOutputEvent((e) => {
+        history.push(e);
+        return Promise.resolve();
+      }),
+    )(() =>
+      runAgent({
+        prompt: "You are a helpful assistant.",
+        tools: [],
+        timezoneIANA: "UTC",
+        maxIterations: 2,
+      })
+    )();
+  } finally {
+    console.error = originalConsoleError;
+  }
+
+  assertEquals(
+    loggedErrors.some((args) =>
+      String(args[0]).includes("Kimi fallback") &&
+      String(args[1]).includes("Kimi HTTP 400")
+    ),
+    true,
+  );
+});
+
+Deno.test("hasKimiToken returns false for whitespace-only strings and empty lazy proxies", async () => {
+  const emptyLazyProxy = new Proxy({}, {
+    get: (_, prop) =>
+      prop === "toString" || prop === "valueOf" || prop === Symbol.toPrimitive
+        ? () => ""
+        : undefined,
+  }) as unknown as string;
+
+  assertEquals(await injectKimiToken("   ")(hasKimiToken)(), false);
+  assertEquals(await injectKimiToken(emptyLazyProxy)(hasKimiToken)(), false);
+  assertEquals(await injectKimiToken("sk-real-key")(hasKimiToken)(), true);
 });

@@ -9,6 +9,7 @@ import {
   segmentHistoryEvents,
   shouldCompactHistory,
   summarizeEvents,
+  summarizeSegmentToHistoryEvent,
 } from "../src/compaction.ts";
 import { injectSecrets, llmTest } from "../test_helpers.ts";
 
@@ -1000,4 +1001,87 @@ Deno.test(
     assertEquals(segments[2].events.length, 2);
     assertEquals(segments[2].start, laterStart);
   },
+);
+
+llmTest(
+  "summarizeEvents and summarizeSegmentToHistoryEvent exclude actions completed in subsequentEvents from Pending Items",
+  injectSecrets(async () => {
+    const base = Date.parse("2026-06-01T10:00:00Z");
+    const prefixEvents: HistoryEvent[] = [
+      makeParticipantUtterance(
+        "Audit the weekly logs, save the report via save_report, email it to team@example.com via send_notification_email, and confirm when finished.",
+        base,
+      ),
+      {
+        id: "call-save-1",
+        type: "tool_call",
+        isOwn: true,
+        name: "save_report",
+        parameters: { title: "Weekly Audit", content: "Found 2 issues." },
+        timestamp: base + 10_000,
+      },
+      {
+        id: "res-save-1",
+        type: "tool_result",
+        isOwn: true,
+        toolCallId: "call-save-1",
+        result: JSON.stringify({ success: true, reportId: "rpt-101" }),
+        timestamp: base + 11_000,
+      },
+    ];
+    const subsequentEvents: HistoryEvent[] = [
+      {
+        id: "call-email-1",
+        type: "tool_call",
+        isOwn: true,
+        name: "send_notification_email",
+        parameters: { to: "team@example.com", reportId: "rpt-101" },
+        timestamp: base + 15_000,
+      },
+      {
+        id: "res-email-1",
+        type: "tool_result",
+        isOwn: true,
+        toolCallId: "call-email-1",
+        result: JSON.stringify({ success: true, sentTo: ["team@example.com"] }),
+        timestamp: base + 16_000,
+      },
+      makeOwnUtterance(
+        "Audit complete. Report rpt-101 was saved and emailed to team@example.com.",
+        base + 20_000,
+      ),
+    ];
+
+    const withoutSubsequent = await summarizeEvents(prefixEvents);
+    const pendingBeforeMatch = withoutSubsequent.match(
+      /## Pending Items\n([\s\S]*?)(?=## |$)/,
+    );
+    const pendingBefore = (pendingBeforeMatch?.[1] ?? "").toLowerCase();
+    assertEquals(
+      pendingBefore.includes("email") || pendingBefore.includes("notify") ||
+        pendingBefore.includes("send_notification_email"),
+      true,
+      `Without subsequentEvents, prefix summary should note pending email step.\nFull summary:\n${withoutSubsequent}`,
+    );
+
+    const summaryEvent = await summarizeSegmentToHistoryEvent(
+      "UTC",
+      subsequentEvents,
+    )({
+      start: base,
+      end: base + 11_000,
+      events: prefixEvents,
+    });
+    const pendingAfterMatch = summaryEvent.text.match(
+      /## Pending Items\n([\s\S]*?)(?=## |$)/,
+    );
+    const pendingAfter = (pendingAfterMatch?.[1] ?? "").toLowerCase();
+    assertEquals(
+      pendingAfter.includes("send_notification_email") ||
+        pendingAfter.includes("email") ||
+        pendingAfter.includes("confirm"),
+      false,
+      `With subsequentEvents completing the email and confirmation, Pending Items must not list them as pending.\nFull summary:\n${summaryEvent.text}`,
+    );
+  }),
 );

@@ -69,14 +69,19 @@ const providerCaller = (
     const result = await geminiCall(events);
     const fallbackEvents = unpreparedHistory ?? events;
     if (
-      result.length === 1 &&
-      isSafetyBlockUtterance(result[0]) &&
+      result.some(isSafetyBlockUtterance) &&
       hasKimiToken() &&
       !eventsHaveAttachments(fallbackEvents)
     ) {
       return await widen(
         kimiAgentCaller({ ...spec, disableStreaming: true }),
-      )(fallbackEvents).catch(() => result);
+      )(fallbackEvents).catch((error) => {
+        console.error(
+          "[chaff] Kimi fallback after Gemini safety block failed:",
+          error,
+        );
+        return result;
+      });
     }
     return result;
   };

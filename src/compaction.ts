@@ -497,6 +497,7 @@ Important rules for Pending Items vs Abandoned Items:
 - If the user moved on to a different topic or chose an alternative WITHOUT explicitly confirming or rejecting a proposal, treat the original proposal as ABANDONED (put it in Abandoned Items, not Pending Items).
 - Only put something in Pending Items if there is a clear open question, unresolved request, or next step the user still expects.
 - Never keep a specific proposal as pending just because the user did not explicitly say no to it.
+- If a "[Subsequent Retained Events]" section is provided after the segment, use it ONLY to verify which steps were already completed later in the conversation. Do NOT summarize those subsequent events, and NEVER list any action, tool call, notification, or reply under Pending Items if it was already completed in those subsequent events.
 
 Important rules for Cumulative Progress & Avoiding Repeated Recommendations:
 - Explicitly preserve any places, activities, media, or items the user stated they already visited, completed, tried, or ruled out, as well as specific recommendations already given, under Decisions or Context so future turns do not recommend them again.
@@ -535,10 +536,70 @@ const isToolEvent = (e: HistoryEvent): boolean =>
 
 const inMemorySummaryCache = new Map<string, Promise<string>>();
 
+const maxSubsequentCondensedEvents = 20;
+const maxSubsequentToolParamChars = 300;
+const maxSubsequentResultChars = 300;
+const maxSubsequentUtteranceChars = 400;
+const maxSubsequentContextChars = 4_000;
+
+const condenseSubsequentEvent = (e: HistoryEvent): string | null => {
+  if (e.type === "tool_call") {
+    if (
+      e.name === setThinkingLevelToolName ||
+      e.name === cleanActiveMemoryToolName ||
+      e.name === "learn_skill" ||
+      e.name === "unlearn_skill"
+    ) {
+      return null;
+    }
+    const args = JSON.stringify(e.parameters ?? {}).slice(
+      0,
+      maxSubsequentToolParamChars,
+    );
+    return `TOOL CALL ${e.name} ${args}`;
+  }
+  if (e.type === "tool_result") {
+    const res = e.result.trim();
+    return res ? `TOOL RESULT ${res.slice(0, maxSubsequentResultChars)}` : null;
+  }
+  if (e.type === "own_utterance" || e.type === "own_edit_message") {
+    const text = e.text.trim();
+    return text
+      ? `ASSISTANT REPLY ${text.slice(0, maxSubsequentUtteranceChars)}`
+      : null;
+  }
+  if (e.type === "own_reaction") {
+    return `ASSISTANT REACTION ${e.reaction}`;
+  }
+  return null;
+};
+
+const formatSubsequentEventsContext = (
+  subsequentEvents?: HistoryEvent[],
+): string => {
+  if (!subsequentEvents || empty(subsequentEvents)) return "";
+  const lines = subsequentEvents
+    .map(condenseSubsequentEvent)
+    .filter((line): line is string => line !== null)
+    .slice(-maxSubsequentCondensedEvents);
+  if (empty(lines)) return "";
+  const body = lines.join("\n").slice(0, maxSubsequentContextChars);
+  return `\n\n[Subsequent Retained Events — already kept verbatim after this segment; do NOT summarize these, and NEVER list any action, tool call, notification, or reply already completed here under Pending Items]\n${body}`;
+};
+
+const buildSummaryInputText = (
+  events: HistoryEvent[],
+  subsequentEvents?: HistoryEvent[],
+): string =>
+  `${eventsToPlainText(events)}${
+    formatSubsequentEventsContext(subsequentEvents)
+  }`;
+
 export const summarizeEvents = async (
   events: HistoryEvent[],
+  subsequentEvents?: HistoryEvent[],
 ): Promise<string> => {
-  const plainText = eventsToPlainText(events);
+  const plainText = buildSummaryInputText(events, subsequentEvents);
   const existing = inMemorySummaryCache.get(plainText);
   if (existing) return existing;
 
@@ -553,9 +614,13 @@ export const summarizeEvents = async (
     inMemorySummaryCache.delete(plainText);
     if (!isContentBlockedError(error)) throw error;
     const nonToolEvents = events.filter((e) => !isToolEvent(e));
+    const nonToolSubsequent = subsequentEvents?.filter((e) => !isToolEvent(e));
     if (nonempty(nonToolEvents) && nonToolEvents.length < events.length) {
       try {
-        const recovered = await summarizeEvents(nonToolEvents);
+        const recovered = await summarizeEvents(
+          nonToolEvents,
+          nonToolSubsequent,
+        );
         inMemorySummaryCache.set(plainText, Promise.resolve(recovered));
         return recovered;
       } catch (innerError) {
@@ -574,11 +639,14 @@ const formatSegmentRange = (start: number, end: number, timezone: string) => {
   return `[This summary covers the period from ${startStr} to ${endStr}]`;
 };
 
-export const summarizeSegmentToHistoryEvent = (timezone: string) =>
+export const summarizeSegmentToHistoryEvent = (
+  timezone: string,
+  subsequentEvents?: HistoryEvent[],
+) =>
 async (
   segment: HistorySegment,
 ): Promise<HistoryEvent & { type: "own_thought"; text: string }> => {
-  const summaryText = await summarizeEvents(segment.events);
+  const summaryText = await summarizeEvents(segment.events, subsequentEvents);
   const rangeHeader = formatSegmentRange(segment.start, segment.end, timezone);
   return {
     id: `summary-${segment.start}-${segment.end}`,

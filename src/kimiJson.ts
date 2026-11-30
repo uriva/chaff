@@ -36,7 +36,7 @@ export const accessKimiChatCompletion = kimiChatCompletionInjection.access;
 
 export const hasKimiToken = (): boolean => {
   try {
-    return Boolean(kimiApiKeyInjection.access());
+    return Boolean(String(kimiApiKeyInjection.access() ?? "").trim());
   } catch {
     return false;
   }
