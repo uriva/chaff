@@ -194,6 +194,46 @@ const codeBlock = document.getElementById("code-block");
 const copyInstallBtn = document.getElementById("copy-install");
 const installStatus = document.getElementById("install-status");
 const copySnippetBtn = document.getElementById("copy-snippet");
+const themeToggleBtn = document.getElementById("theme-toggle");
+
+const THEME_STORAGE_KEY = "chaff-theme";
+
+const applyTheme = (isDark) => {
+  document.documentElement.classList.toggle("dark", isDark);
+  document.documentElement.style.colorScheme = isDark ? "dark" : "light";
+  if (themeToggleBtn) {
+    const label = isDark ? "Switch to light mode" : "Switch to dark mode";
+    themeToggleBtn.setAttribute("aria-label", label);
+    themeToggleBtn.setAttribute("title", label);
+  }
+};
+
+applyTheme(document.documentElement.classList.contains("dark"));
+
+if (themeToggleBtn) {
+  themeToggleBtn.addEventListener("click", () => {
+    const nextDark = !document.documentElement.classList.contains("dark");
+    applyTheme(nextDark);
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, nextDark ? "dark" : "light");
+    } catch {
+      // ignore storage errors
+    }
+  });
+}
+
+if (window.matchMedia) {
+  const media = window.matchMedia("(prefers-color-scheme: dark)");
+  media.addEventListener("change", (e) => {
+    try {
+      const saved = localStorage.getItem(THEME_STORAGE_KEY);
+      if (saved === "light" || saved === "dark") return;
+    } catch {
+      // ignore storage errors
+    }
+    applyTheme(e.matches);
+  });
+}
 
 let snippet = "im";
 let runId = 0;

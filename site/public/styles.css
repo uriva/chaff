@@ -87,6 +87,38 @@ a {
   color: #0a0a0a;
 }
 
+.theme-toggle {
+  border: 0;
+  background: transparent;
+  color: #a3a3a3;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: color 140ms ease, background 140ms ease;
+}
+
+.theme-toggle:hover {
+  color: #0a0a0a;
+  background: #f5f5f5;
+}
+
+.theme-toggle .icon-sun {
+  display: none;
+}
+
+html.dark .theme-toggle .icon-moon {
+  display: none;
+}
+
+html.dark .theme-toggle .icon-sun {
+  display: block;
+}
+
 /* Main */
 .main {
   padding-top: 52px;
@@ -667,4 +699,240 @@ a {
   .demo-body {
     min-height: 640px;
   }
+}
+
+/* Dark mode */
+html.dark,
+html.dark body {
+  background: #0a0a0a;
+  color: #f5f5f5;
+}
+
+html.dark .muted {
+  color: #a3a3a3;
+}
+
+html.dark .inline-code {
+  background: #1c1c1c;
+  color: #f5f5f5;
+}
+
+html.dark .brand-dot {
+  background: #ffffff;
+}
+
+html.dark .nav {
+  color: #a3a3a3;
+}
+
+html.dark .nav a:hover,
+html.dark .theme-toggle:hover {
+  color: #ffffff;
+}
+
+html.dark .theme-toggle:hover {
+  background: #171717;
+}
+
+html.dark .sub,
+html.dark .list-item p,
+html.dark .more-item p,
+html.dark .section-note,
+html.dark .link-row {
+  color: #a3a3a3;
+}
+
+html.dark .pill-primary {
+  background: #ffffff;
+  color: #0a0a0a;
+}
+
+html.dark .pill-primary:hover {
+  background: #e5e5e5;
+}
+
+html.dark .pill-status {
+  color: #525252;
+  border-left-color: rgba(10, 10, 10, 0.18);
+}
+
+html.dark .pill-secondary {
+  border-color: #262626;
+  background: #111111;
+  color: #f5f5f5;
+}
+
+html.dark .pill-secondary:hover {
+  border-color: #525252;
+  background: #171717;
+}
+
+html.dark .demo-card,
+html.dark .table-card {
+  border-color: #262626;
+  background: #111111;
+}
+
+html.dark .demo-head,
+html.dark .code-head {
+  border-bottom-color: #1f1f1f;
+  color: #737373;
+}
+
+html.dark .demo-title {
+  color: #f5f5f5;
+}
+
+html.dark .demo-tab,
+html.dark .code-tab {
+  color: #a3a3a3;
+}
+
+html.dark .demo-tab:hover,
+html.dark .code-tab:hover,
+html.dark .replay-btn:hover {
+  color: #ffffff;
+}
+
+html.dark .demo-tab.is-active,
+html.dark .code-tab.is-active {
+  background: #ffffff;
+  color: #0a0a0a;
+}
+
+html.dark .replay-btn {
+  color: #737373;
+}
+
+html.dark .reaction-chip {
+  background: #171717;
+  border-color: #262626;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+}
+
+html.dark .reaction-who {
+  color: #a3a3a3;
+}
+
+html.dark .bubble-human {
+  background: #1c1c1c;
+  color: #f5f5f5;
+}
+
+html.dark .bubble-agent {
+  background: #ffffff;
+  color: #0a0a0a;
+}
+
+html.dark .bubble-meta {
+  color: #a3a3a3;
+}
+
+html.dark .bubble-agent .bubble-meta {
+  color: #525252;
+}
+
+html.dark .meta-pill {
+  color: #a3a3a3;
+  background: #171717;
+  border-color: #262626;
+}
+
+html.dark .chat-notice {
+  color: #737373;
+}
+
+html.dark .typing-bubble {
+  background: #ffffff;
+}
+
+html.dark .typing-dot {
+  background: #525252;
+}
+
+html.dark .more-features {
+  border-color: #262626;
+  background: #111111;
+}
+
+html.dark .more-summary {
+  color: #f5f5f5;
+}
+
+html.dark .more-summary:hover {
+  background: #171717;
+}
+
+html.dark .more-features[open] .more-summary {
+  border-bottom-color: #262626;
+  background: #111111;
+}
+
+html.dark .more-meta {
+  color: #737373;
+}
+
+html.dark .more-list {
+  background: #111111;
+}
+
+html.dark .more-item h3,
+html.dark .section-note a,
+html.dark .link-row a:hover {
+  color: #f5f5f5;
+}
+
+html.dark .bench-table th,
+html.dark .bench-table td {
+  border-bottom-color: #1f1f1f;
+}
+
+html.dark .bench-table th {
+  color: #a3a3a3;
+  background: #171717;
+}
+
+html.dark .code-card {
+  border-color: #262626;
+  background: #111111;
+}
+
+html.dark .code-card .code-head {
+  background: #141414;
+}
+
+html.dark .code-pre {
+  color: #e5e5e5;
+}
+
+html.dark .tok-kw {
+  color: #f87171;
+}
+
+html.dark .tok-str {
+  color: #86efac;
+}
+
+html.dark .tok-num {
+  color: #7dd3fc;
+}
+
+html.dark .tok-fn {
+  color: #93c5fd;
+}
+
+html.dark .tok-key {
+  color: #d4d4d4;
+}
+
+html.dark .tok-cmt {
+  color: #737373;
+}
+
+html.dark .footer {
+  color: #737373;
+}
+
+html.dark .footer-links a:hover {
+  color: #e5e5e5;
 }
