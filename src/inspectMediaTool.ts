@@ -5,6 +5,7 @@ import {
   getHistory,
   type HistoryEvent,
   type MediaAttachment,
+  pruneOldToolResultMedia,
   type Tool,
   type ToolReturn,
 } from "./agent.ts";
@@ -45,7 +46,9 @@ export const isMediaUrlAlreadyVisibleInHistory = (
   history: HistoryEvent[],
   url: string,
 ): boolean => {
-  const activeEvents = applyCleanActiveMemoryDirectives(history);
+  const activeEvents = pruneOldToolResultMedia(
+    applyCleanActiveMemoryDirectives(history),
+  );
   const inspectCallIds = new Set(
     activeEvents
       .filter((e) =>

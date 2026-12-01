@@ -2777,6 +2777,78 @@ export type ProjectHistoryOptions = {
   activeTurnStartedAt?: number;
 };
 
+export const maxRetainedToolResultMediaEvents = 3;
+export const omittedToolMediaNoticePrefix = "[Previously viewed media omitted:";
+
+const mediaAttachmentDedupeKeys = (
+  attachments: MediaAttachment[],
+): string[] =>
+  attachments.flatMap((att) => [
+    ...(att.caption?.trim() ? [`caption:${att.caption.trim()}`] : []),
+    ...(att.kind === "file" && att.fileUri.trim()
+      ? [`uri:${att.fileUri.trim()}`]
+      : []),
+  ]);
+
+const formatOmittedToolMediaNotice = (
+  attachments: MediaAttachment[],
+): string =>
+  `${omittedToolMediaNoticePrefix} ${
+    attachments.map((att) =>
+      `${
+        att.caption ?? (att.kind === "file" ? att.fileUri : att.mimeType)
+      } (${att.mimeType})`
+    ).join(", ")
+  } — re-read or inspect again if needed]`;
+
+export const pruneOldToolResultMedia = (
+  events: HistoryEvent[],
+  maxRetained = maxRetainedToolResultMediaEvents,
+): HistoryEvent[] => {
+  const mediaToolResultIndices = events.reduce<number[]>(
+    (acc, e, idx) =>
+      e.type === "tool_result" && nonempty(e.attachments ?? [])
+        ? [...acc, idx]
+        : acc,
+    [],
+  );
+  if (empty(mediaToolResultIndices)) return events;
+
+  const seenKeys = new Set<string>();
+  const keptIndices = new Set<number>();
+  [...mediaToolResultIndices].reverse().forEach((idx) => {
+    const ev = events[idx];
+    if (ev.type !== "tool_result" || !ev.attachments) return;
+    const keys = mediaAttachmentDedupeKeys(ev.attachments);
+    const isSuperseded = nonempty(keys) && keys.some((k) => seenKeys.has(k));
+    keys.forEach((k) => seenKeys.add(k));
+    if (!isSuperseded && keptIndices.size < maxRetained) {
+      keptIndices.add(idx);
+    }
+  });
+
+  if (keptIndices.size === mediaToolResultIndices.length) return events;
+
+  return events.map((event, idx) => {
+    if (
+      event.type !== "tool_result" ||
+      !nonempty(event.attachments ?? []) ||
+      keptIndices.has(idx)
+    ) {
+      return event;
+    }
+    const notice = formatOmittedToolMediaNotice(event.attachments ?? []);
+    const nextResult = event.result.includes(omittedToolMediaNoticePrefix)
+      ? event.result
+      : `${event.result}\n${notice}`;
+    return {
+      ...event,
+      result: nextResult,
+      attachments: undefined,
+    };
+  });
+};
+
 export const projectHistoryToModelContext = async ({
   rawHistory,
   timezoneIANA = "UTC",
@@ -2816,7 +2888,9 @@ export const projectHistoryToModelContext = async ({
     );
   }
 
-  return normalizeHistoryForModel(projectedEvents, deferredToolNames);
+  const mediaPruned = pruneOldToolResultMedia(projectedEvents);
+
+  return normalizeHistoryForModel(mediaPruned, deferredToolNames);
 };
 
 // True when the (already-normalized) history contains the system-notification
@@ -4103,6 +4177,52 @@ const disambiguateNewToolCalls = (
   });
 };
 
+const utteranceDedupKey = (text: string): string =>
+  text.trim().replace(/\s+/g, " ");
+
+const filterDuplicateRunUtterances = (
+  emittedKeys: ReadonlySet<string>,
+  events: HistoryEvent[],
+): HistoryEvent[] => {
+  const seen = new Set(emittedKeys);
+  return events.filter((event) => {
+    if (event.type !== "own_utterance" || nonempty(event.attachments ?? [])) {
+      return true;
+    }
+    const key = utteranceDedupKey(event.text);
+    if (!key) return true;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+};
+
+const recordEmittedUtteranceKeys = (
+  emittedKeys: Set<string>,
+  events: HistoryEvent[],
+): void => {
+  events.forEach((event) => {
+    if (event.type === "own_utterance" && empty(event.attachments ?? [])) {
+      const key = utteranceDedupKey(event.text);
+      if (key) emittedKeys.add(key);
+    }
+  });
+};
+
+const shouldHoldUtterancesForDeferredTools = (
+  events: HistoryEvent[],
+  deferredToolNames: ReadonlySet<string> | undefined,
+): boolean => {
+  if (!deferredToolNames) return false;
+  const hasUtterance = events.some((e) => e.type === "own_utterance");
+  const toolCalls = events.filter(
+    (e): e is ToolUse<Record<string, unknown>> => e.type === "tool_call",
+  );
+  return hasUtterance &&
+    nonempty(toolCalls) &&
+    toolCalls.every((t) => isDeferredToolCallEvent(t, deferredToolNames));
+};
+
 const emitOutputEvents = (events: HistoryEvent[]) => {
   const utterances = events.filter((e) => e.type === "own_utterance");
   if (utterances.length <= 1) return each(outputEvent)(events);
@@ -4165,6 +4285,10 @@ export const runAbstractAgent = (
     const startedFromDeferredWakeup = isDeferredToolWakeupHistory(
       await getHistory(),
     );
+    const emittedUtteranceKeys = new Set<string>();
+    const deferredToolNamesSet = spec.deferredToolNames
+      ? new Set(spec.deferredToolNames)
+      : undefined;
     const midRunCompactionState: MidRunCompactionState = {
       lastCompactedTokens: 0,
     };
@@ -4380,18 +4504,59 @@ export const runAbstractAgent = (
         latestHistoryBeforeEmit,
         deduplicatedEmit,
       );
+      const emitWithoutDupUtterances = filterDuplicateRunUtterances(
+        emittedUtteranceKeys,
+        emitWithUniqueIds,
+      );
+      const suppressedDuplicateUtterance =
+        emitWithoutDupUtterances.length < emitWithUniqueIds.length;
+      if (
+        suppressedDuplicateUtterance &&
+        !emitWithoutDupUtterances.some((ev) =>
+          ev.type === "tool_call" || ev.type === "own_utterance"
+        )
+      ) {
+        if (nonempty(emitWithoutDupUtterances)) {
+          await emitOutputEvents(emitWithoutDupUtterances);
+        }
+        turnEnded = true;
+        const toEmit = pendingToUnlearn;
+        pendingToUnlearn = [];
+        await emitPendingUnlearnEvents(toEmit);
+        if (!startedFromDeferredWakeup) {
+          await emitIdleSkillUnlearnEvents(skillsArr);
+        }
+        scheduleHistoryCompaction(spec, await getHistory());
+        return;
+      }
 
       // Process what needs to be emitted
-      if (emitWithUniqueIds.length > 0) {
-        await emitOutputEvents(emitWithUniqueIds);
+      if (emitWithoutDupUtterances.length > 0) {
+        const holdUtterances = shouldHoldUtterancesForDeferredTools(
+          emitWithoutDupUtterances,
+          deferredToolNamesSet,
+        );
+        const heldUtterances = holdUtterances
+          ? emitWithoutDupUtterances.filter((e) => e.type === "own_utterance")
+          : [];
+        const immediateEvents = holdUtterances
+          ? emitWithoutDupUtterances.filter((e) => e.type !== "own_utterance")
+          : emitWithoutDupUtterances;
+
+        await emitOutputEvents(immediateEvents);
+        recordEmittedUtteranceKeys(emittedUtteranceKeys, immediateEvents);
 
         const { hadDeferred, allToolsTerminal } = await executeFunctionCalls(
           allTools,
           undefined,
           skillsArr,
           scratchPad,
-        )(emitWithUniqueIds);
+        )(emitWithoutDupUtterances);
         if (hadDeferred) {
+          if (nonempty(heldUtterances)) {
+            await emitOutputEvents(heldUtterances);
+            recordEmittedUtteranceKeys(emittedUtteranceKeys, heldUtterances);
+          }
           scheduleHistoryCompaction(spec, await getHistory());
           return;
         }
@@ -4401,7 +4566,7 @@ export const runAbstractAgent = (
         retryCounts.doNothing = 0;
 
         const updatedHistory = await getHistory();
-        const hasToolCalls = emitWithUniqueIds.some((ev: HistoryEvent) =>
+        const hasToolCalls = emitWithoutDupUtterances.some((ev: HistoryEvent) =>
           ev.type === "tool_call"
         );
         if (
@@ -4409,7 +4574,7 @@ export const runAbstractAgent = (
             (allToolsTerminal && !hasUnansweredUserMessage(updatedHistory))) &&
           nonempty(updatedHistory) &&
           last(updatedHistory).isOwn &&
-          !emitWithUniqueIds.every((ev: HistoryEvent) =>
+          !emitWithoutDupUtterances.every((ev: HistoryEvent) =>
             ev.type === "own_thought"
           )
         ) {
