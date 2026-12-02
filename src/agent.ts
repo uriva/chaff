@@ -3960,6 +3960,7 @@ export type AgentSpec = AgentInputs & {
     endpoint: import("./duplex.ts").DuplexEndpoint;
     voiceName: string;
     participantName: string;
+    deferredSkills?: Promise<Skill[]>;
   };
   toolOutputScratchPad?: ToolOutputScratchPad;
   // Tools whose parameters may legitimately carry hosts that appear in no

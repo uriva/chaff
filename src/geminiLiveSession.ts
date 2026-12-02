@@ -26,12 +26,29 @@ export type AudioSessionDebugEvent = {
   message: string;
 };
 
+export type LiveAutomaticActivityDetection = {
+  disabled?: boolean;
+  startOfSpeechSensitivity?: "START_SENSITIVITY_HIGH" | "START_SENSITIVITY_LOW";
+  endOfSpeechSensitivity?: "END_SENSITIVITY_HIGH" | "END_SENSITIVITY_LOW";
+  prefixPaddingMs?: number;
+  silenceDurationMs?: number;
+};
+
+export const defaultLiveAutomaticActivityDetection:
+  LiveAutomaticActivityDetection = {
+    disabled: false,
+    endOfSpeechSensitivity: "END_SENSITIVITY_LOW",
+    prefixPaddingMs: 100,
+    silenceDurationMs: 800,
+  };
+
 export type AudioSessionConfig = {
   apiKey: string;
   prompt: string;
   voiceName: string;
   model?: string;
   turnTimeoutMs?: number;
+  automaticActivityDetection?: LiveAutomaticActivityDetection;
   // deno-lint-ignore no-explicit-any
   tools?: Tool<any>[];
   onDebug?: (event: AudioSessionDebugEvent) => void;
@@ -247,46 +264,21 @@ const buildLiveVoiceConfig = (voiceName: string) =>
     ? { voice: voiceName }
     : { prebuiltVoiceConfig: { voiceName } };
 
-export const buildLiveSetupMessage = ({
-  model = defaultLiveModel,
-  voiceName,
-  prompt,
-  declarations,
-  maxBytes = maxLiveSetupBytes,
-}: {
-  model?: string;
-  voiceName: string;
-  prompt?: string;
-  declarations?: LiveFunctionDeclaration[];
-  maxBytes?: number;
-}): string => {
-  const buildPayload = (p?: string, decls?: LiveFunctionDeclaration[]) => ({
-    setup: {
-      model,
-      generationConfig: {
-        responseModalities: ["AUDIO"],
-        speechConfig: {
-          voiceConfig: buildLiveVoiceConfig(voiceName),
-        },
-      },
-      inputAudioTranscription: {},
-      outputAudioTranscription: {},
-      ...(p ? { systemInstruction: { parts: [{ text: p }] } } : {}),
-      ...(decls && decls.length > 0
-        ? { tools: [{ functionDeclarations: decls }] }
-        : {}),
-    },
-  });
-
+const fitPromptAndDeclarationsToBudget = (
+  buildJson: (p?: string, decls?: LiveFunctionDeclaration[]) => string,
+  prompt?: string,
+  declarations?: LiveFunctionDeclaration[],
+  maxBytes: number = maxLiveSetupBytes,
+): string => {
   let currentDecls = declarations ? [...declarations] : [];
   let currentPrompt = prompt;
-  let setupMsg = JSON.stringify(buildPayload(currentPrompt, currentDecls));
-  let byteLength = utf8ByteLength(setupMsg);
+  let serialized = buildJson(currentPrompt, currentDecls);
+  let byteLength = utf8ByteLength(serialized);
 
   if (byteLength > maxBytes && currentDecls.length > 0) {
     currentDecls = currentDecls.map(compactDeclaration);
-    setupMsg = JSON.stringify(buildPayload(currentPrompt, currentDecls));
-    byteLength = utf8ByteLength(setupMsg);
+    serialized = buildJson(currentPrompt, currentDecls);
+    byteLength = utf8ByteLength(serialized);
   }
 
   if (
@@ -302,14 +294,14 @@ export const buildLiveSetupMessage = ({
         currentPrompt.length - excess,
       ),
     );
-    setupMsg = JSON.stringify(buildPayload(currentPrompt, currentDecls));
-    byteLength = utf8ByteLength(setupMsg);
+    serialized = buildJson(currentPrompt, currentDecls);
+    byteLength = utf8ByteLength(serialized);
   }
 
   while (byteLength > maxBytes && currentDecls.length > 5) {
     currentDecls.pop();
-    setupMsg = JSON.stringify(buildPayload(currentPrompt, currentDecls));
-    byteLength = utf8ByteLength(setupMsg);
+    serialized = buildJson(currentPrompt, currentDecls);
+    byteLength = utf8ByteLength(serialized);
   }
 
   if (byteLength > maxBytes && currentPrompt) {
@@ -318,18 +310,94 @@ export const buildLiveSetupMessage = ({
       currentPrompt,
       Math.max(500, currentPrompt.length - excess),
     );
-    setupMsg = JSON.stringify(buildPayload(currentPrompt, currentDecls));
-    byteLength = utf8ByteLength(setupMsg);
+    serialized = buildJson(currentPrompt, currentDecls);
+    byteLength = utf8ByteLength(serialized);
   }
 
   while (byteLength > maxBytes && currentDecls.length > 0) {
     currentDecls.pop();
-    setupMsg = JSON.stringify(buildPayload(currentPrompt, currentDecls));
-    byteLength = utf8ByteLength(setupMsg);
+    serialized = buildJson(currentPrompt, currentDecls);
+    byteLength = utf8ByteLength(serialized);
   }
 
-  return setupMsg;
+  return serialized;
 };
+
+export const buildLiveSetupMessage = ({
+  model = defaultLiveModel,
+  voiceName,
+  prompt,
+  declarations,
+  automaticActivityDetection = defaultLiveAutomaticActivityDetection,
+  maxBytes = maxLiveSetupBytes,
+}: {
+  model?: string;
+  voiceName: string;
+  prompt?: string;
+  declarations?: LiveFunctionDeclaration[];
+  automaticActivityDetection?: LiveAutomaticActivityDetection;
+  maxBytes?: number;
+}): string =>
+  fitPromptAndDeclarationsToBudget(
+    (p, decls) =>
+      JSON.stringify({
+        setup: {
+          model,
+          generationConfig: {
+            responseModalities: ["AUDIO"],
+            speechConfig: {
+              voiceConfig: buildLiveVoiceConfig(voiceName),
+            },
+          },
+          realtimeInputConfig: {
+            automaticActivityDetection,
+          },
+          inputAudioTranscription: {},
+          outputAudioTranscription: {},
+          ...(p ? { systemInstruction: { parts: [{ text: p }] } } : {}),
+          ...(decls && decls.length > 0
+            ? { tools: [{ functionDeclarations: decls }] }
+            : {}),
+        },
+      }),
+    prompt,
+    declarations,
+    maxBytes,
+  );
+
+export const buildLiveContextUpdateMessage = ({
+  systemInstruction,
+  declarations,
+  includeTools = false,
+  maxBytes = maxLiveSetupBytes,
+}: {
+  systemInstruction?: string;
+  declarations?: LiveFunctionDeclaration[];
+  includeTools?: boolean;
+  maxBytes?: number;
+}): string =>
+  fitPromptAndDeclarationsToBudget(
+    (p, decls) =>
+      JSON.stringify({
+        contextUpdate: {
+          ...(p !== undefined
+            ? { systemInstruction: { parts: [{ text: p }] } }
+            : {}),
+          ...(includeTools
+            ? {
+              tools: {
+                tools: decls && decls.length > 0
+                  ? [{ functionDeclarations: decls }]
+                  : [],
+              },
+            }
+            : {}),
+        },
+      }),
+    systemInstruction,
+    declarations,
+    maxBytes,
+  );
 
 export const createAudioSession = async ({
   apiKey,
@@ -337,6 +405,7 @@ export const createAudioSession = async ({
   voiceName,
   model = defaultModel,
   turnTimeoutMs = defaultTurnTimeoutMs,
+  automaticActivityDetection,
   tools,
   onDebug,
   onSessionEvent,
@@ -380,6 +449,7 @@ export const createAudioSession = async ({
           voiceName,
           prompt,
           declarations,
+          ...(automaticActivityDetection ? { automaticActivityDetection } : {}),
         });
         ws.send(setupMsg);
       });
@@ -609,16 +679,17 @@ export const createAudioSession = async ({
       tools?: Tool<any>[];
     }) => {
       if (ws.readyState !== WebSocket.OPEN) return;
-      const contextUpdate = {
-        ...(systemInstruction !== undefined
-          ? { systemInstruction: { parts: [{ text: systemInstruction }] } }
-          : {}),
-        ...(nextTools !== undefined
-          ? { tools: { tools: toolsToDeclarations(nextTools) } }
-          : {}),
-      };
-      if (Object.keys(contextUpdate).length === 0) return;
-      ws.send(JSON.stringify({ contextUpdate }));
+      if (systemInstruction === undefined && nextTools === undefined) return;
+      const declarations = nextTools && nextTools.length > 0
+        ? toolsToDeclarations(nextTools)[0]?.functionDeclarations
+        : [];
+      ws.send(
+        buildLiveContextUpdateMessage({
+          systemInstruction,
+          declarations,
+          includeTools: nextTools !== undefined,
+        }),
+      );
     },
     sendText: (text: string) =>
       sendClientContent({

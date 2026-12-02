@@ -582,6 +582,29 @@ export const collectAllAudioTools = (
   return deduped.slice(0, limit);
 };
 
+const buildAudioSystemPrompt = (
+  spec: AgentSpec & { transport: { kind: "audio" } },
+  historyPrompt: string,
+): string => {
+  const skillsPrompt = formatAudioSkillsPrompt(spec.skills);
+  const sanitizedPrompt = sanitizeAudioSystemPrompt(
+    spec.conversationContext
+      ? `${spec.prompt}\n\n${spec.conversationContext}`
+      : spec.prompt,
+  );
+  return `${sanitizedPrompt}${historyPrompt}${skillsPrompt}\n\n${invisibleToolUseInstruction}\n\nIn this live audio session, if background noise or an irrelevant sound occurs and you have nothing to say, stay completely silent by replying with an empty string. Once the conversation language is established, stay strictly in that language throughout the call — telephone audio has narrow bandwidth, so never switch to an unrelated foreign language (such as German or Spanish) unless the caller explicitly asks you to switch languages.`;
+};
+
+const mergeAudioSkills = (
+  existing: Skill[] | undefined,
+  incoming: Skill[],
+): Skill[] => {
+  const byName = new Map<string, Skill>();
+  for (const s of existing ?? []) byName.set(s.name.toLowerCase(), s);
+  for (const s of incoming) byName.set(s.name.toLowerCase(), s);
+  return [...byName.values()];
+};
+
 const createSessionConfig = (
   spec: AgentSpec & { transport: { kind: "audio" } },
   endpoint: DuplexEndpoint,
@@ -653,16 +676,9 @@ const createSessionConfig = (
   });
   state.flushPendingUtterance = sessionHandler.flushPending;
   const allTools = collectAllAudioTools(spec.tools, spec.skills);
-  const skillsPrompt = formatAudioSkillsPrompt(spec.skills);
-  const sanitizedPrompt = sanitizeAudioSystemPrompt(
-    spec.conversationContext
-      ? `${spec.prompt}\n\n${spec.conversationContext}`
-      : spec.prompt,
-  );
   return {
     apiKey: accessGeminiToken(),
-    prompt:
-      `${sanitizedPrompt}${historyPrompt}${skillsPrompt}\n\n${invisibleToolUseInstruction}\n\nIn this live audio session, if background noise or an irrelevant sound occurs and you have nothing to say, stay completely silent by replying with an empty string. Once the conversation language is established, stay strictly in that language throughout the call — telephone audio has narrow bandwidth, so never switch to an unrelated foreign language (such as German or Spanish) unless the caller explicitly asks you to switch languages.`,
+    prompt: buildAudioSystemPrompt(spec, historyPrompt),
     voiceName: spec.transport.voiceName,
     tools: allTools,
     onDebug: (msg) => {
@@ -743,6 +759,7 @@ export const runAudioAgentLoop = async (
     .catch(() => [] as HistoryEvent[]);
   const historyPrompt = formatAudioHistoryContext(initialHistory);
   let audioInputBuffer = new Uint8Array(0);
+  let activeInputSampleRate: 8000 | 16000 = 16000;
   let loggedFirstAudioIn = false;
 
   const state = {
@@ -832,6 +849,39 @@ export const runAudioAgentLoop = async (
   );
   console.log("[audio] session created");
 
+  if (typedSpec.transport.deferredSkills) {
+    typedSpec.transport.deferredSkills
+      .then((extraSkills) =>
+        runInContext(() => {
+          if (state.isClosed || extraSkills.length === 0) return;
+          const boundExtra = extraSkills.map((s) => ({
+            ...s,
+            tools: s.tools.map(bindTool),
+          }));
+          typedSpec.skills = mergeAudioSkills(typedSpec.skills, boundExtra);
+          if (!state.isReconnecting && state.session) {
+            state.session.sendContextUpdate({
+              systemInstruction: buildAudioSystemPrompt(
+                typedSpec,
+                historyPrompt,
+              ),
+              tools: collectAllAudioTools(typedSpec.tools, typedSpec.skills),
+            });
+            console.log(
+              `[audio] applied ${boundExtra.length} deferred skills via sendContextUpdate`,
+            );
+          }
+        })
+      )
+      .catch((e) => {
+        console.error(
+          `[audio] deferredSkills failed: ${
+            e instanceof Error ? e.message : String(e)
+          }`,
+        );
+      });
+  }
+
   await new Promise<void>((resolve) => {
     state.resolveLoop = resolve;
     endpoint.onData((message) =>
@@ -865,7 +915,7 @@ export const runAudioAgentLoop = async (
           } else if (message.type === "flush") {
             if (audioInputBuffer.length > 0) {
               state.session.streamAudioChunks([{
-                mimeType: "audio/pcm;rate=16000",
+                mimeType: `audio/pcm;rate=${activeInputSampleRate}`,
                 dataBase64: bytesToBase64(audioInputBuffer),
               }]);
               audioInputBuffer = new Uint8Array(0);
@@ -876,6 +926,19 @@ export const runAudioAgentLoop = async (
               loggedFirstAudioIn = true;
               console.log("[audio] first input audio received");
             }
+            const is8kBatch = message.chunks.length > 0 &&
+              message.chunks.every(({ mimeType }) => mimeType.includes("8000"));
+            const targetRate: 8000 | 16000 = is8kBatch ? 8000 : 16000;
+            if (targetRate !== activeInputSampleRate) {
+              if (audioInputBuffer.length > 0) {
+                state.session.streamAudioChunks([{
+                  mimeType: `audio/pcm;rate=${activeInputSampleRate}`,
+                  dataBase64: bytesToBase64(audioInputBuffer),
+                }]);
+                audioInputBuffer = new Uint8Array(0);
+              }
+              activeInputSampleRate = targetRate;
+            }
             const incomingBytes = concatBytes([
               ...message.chunks.map(({ mimeType, dataBase64 }) =>
                 mimeType.includes("24000")
@@ -885,12 +948,14 @@ export const runAudioAgentLoop = async (
             ]);
             audioInputBuffer = concatBytes([audioInputBuffer, incomingBytes]);
 
+            const chunkBytes = activeInputSampleRate === 8000 ? 1600 : 3200;
+            const outMime = `audio/pcm;rate=${activeInputSampleRate}`;
             const chunksToStream: LiveAudioChunk[] = [];
-            while (audioInputBuffer.length >= 3200) {
-              const piece = audioInputBuffer.slice(0, 3200);
-              audioInputBuffer = audioInputBuffer.slice(3200);
+            while (audioInputBuffer.length >= chunkBytes) {
+              const piece = audioInputBuffer.slice(0, chunkBytes);
+              audioInputBuffer = audioInputBuffer.slice(chunkBytes);
               chunksToStream.push({
-                mimeType: "audio/pcm;rate=16000",
+                mimeType: outMime,
                 dataBase64: bytesToBase64(piece),
               });
             }

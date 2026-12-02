@@ -2,8 +2,10 @@ import { assertEquals } from "@std/assert";
 import { z } from "zod/v4";
 import { tool } from "../mod.ts";
 import {
+  buildLiveContextUpdateMessage,
   buildLiveSetupMessage,
   createAudioSession,
+  defaultLiveAutomaticActivityDetection,
   defaultLiveModel,
   toolsToDeclarations,
 } from "../src/geminiLiveSession.ts";
@@ -42,6 +44,23 @@ Deno.test(
       statelessSetup.setup.generationConfig.speechConfig.voiceConfig,
       { voice: "voicekey_stateless_456" },
     );
+    assertEquals(
+      presetSetup.setup.realtimeInputConfig.automaticActivityDetection,
+      defaultLiveAutomaticActivityDetection,
+    );
+
+    const ctxUpdate = JSON.parse(
+      buildLiveContextUpdateMessage({
+        systemInstruction: "Updated instructions",
+        includeTools: true,
+        declarations: [],
+      }),
+    );
+    assertEquals(
+      ctxUpdate.contextUpdate.systemInstruction.parts[0].text,
+      "Updated instructions",
+    );
+    assertEquals(ctxUpdate.contextUpdate.tools, { tools: [] });
   },
 );
 
