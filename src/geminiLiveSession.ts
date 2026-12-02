@@ -52,7 +52,7 @@ type PendingTurn = {
   timeout: number;
 };
 
-export const defaultLiveModel = "models/gemini-3.8-live";
+export const defaultLiveModel = "models/gemini-4-live";
 export const defaultModel = defaultLiveModel;
 export const geminiLiveVersion = defaultLiveModel;
 const defaultTurnTimeoutMs = 45_000;
@@ -178,6 +178,11 @@ export type AudioSession = {
   sendClientContent: (
     params: ClientContentParams,
   ) => Promise<AudioSessionEvent[]>;
+  sendContextUpdate: (params: {
+    systemInstruction?: string;
+    // deno-lint-ignore no-explicit-any
+    tools?: Tool<any>[];
+  }) => void;
   sendAudio: (chunk: LiveAudioChunk) => Promise<AudioSessionEvent[]>;
   sendAudioChunks: (chunks: LiveAudioChunk[]) => Promise<AudioSessionEvent[]>;
   streamAudioChunks: (chunks: LiveAudioChunk[]) => void;
@@ -237,6 +242,11 @@ const trimPromptPreservingTail = (
 
 const utf8ByteLength = (text: string) => new TextEncoder().encode(text).length;
 
+const buildLiveVoiceConfig = (voiceName: string) =>
+  voiceName.startsWith("voice_") || voiceName.startsWith("voicekey_")
+    ? { voice: voiceName }
+    : { prebuiltVoiceConfig: { voiceName } };
+
 export const buildLiveSetupMessage = ({
   model = defaultLiveModel,
   voiceName,
@@ -256,9 +266,7 @@ export const buildLiveSetupMessage = ({
       generationConfig: {
         responseModalities: ["AUDIO"],
         speechConfig: {
-          voiceConfig: {
-            prebuiltVoiceConfig: { voiceName },
-          },
+          voiceConfig: buildLiveVoiceConfig(voiceName),
         },
       },
       inputAudioTranscription: {},
@@ -336,7 +344,7 @@ export const createAudioSession = async ({
 }: AudioSessionConfig): Promise<AudioSession> => {
   const runInContext = AsyncLocalStorage.snapshot();
   const ws = new WebSocket(
-    `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContent?key=${apiKey}`,
+    `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${apiKey}`,
   );
   let pendingTurn: PendingTurn | undefined;
   let activeTurn = false;
@@ -592,6 +600,26 @@ export const createAudioSession = async ({
 
   return {
     sendClientContent,
+    sendContextUpdate: ({
+      systemInstruction,
+      tools: nextTools,
+    }: {
+      systemInstruction?: string;
+      // deno-lint-ignore no-explicit-any
+      tools?: Tool<any>[];
+    }) => {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      const contextUpdate = {
+        ...(systemInstruction !== undefined
+          ? { systemInstruction: { parts: [{ text: systemInstruction }] } }
+          : {}),
+        ...(nextTools !== undefined
+          ? { tools: { tools: toolsToDeclarations(nextTools) } }
+          : {}),
+      };
+      if (Object.keys(contextUpdate).length === 0) return;
+      ws.send(JSON.stringify({ contextUpdate }));
+    },
     sendText: (text: string) =>
       sendClientContent({
         turns: [

@@ -4,6 +4,7 @@ import { tool } from "../mod.ts";
 import {
   buildLiveSetupMessage,
   createAudioSession,
+  defaultLiveModel,
   toolsToDeclarations,
 } from "../src/geminiLiveSession.ts";
 import {
@@ -14,7 +15,38 @@ import {
 } from "../src/audioTransportAgent.ts";
 
 Deno.test(
-  "toolsToDeclarations configures tools with NON_BLOCKING behavior for Gemini Live 3.8",
+  "defaultLiveModel targets Gemini 4 Live and buildLiveSetupMessage routes preset vs replicated voice IDs",
+  () => {
+    assertEquals(defaultLiveModel, "models/gemini-4-live");
+    const presetSetup = JSON.parse(
+      buildLiveSetupMessage({ voiceName: "ar-001-training-12" }),
+    );
+    assertEquals(presetSetup.setup.model, "models/gemini-4-live");
+    assertEquals(
+      presetSetup.setup.generationConfig.speechConfig.voiceConfig,
+      { prebuiltVoiceConfig: { voiceName: "ar-001-training-12" } },
+    );
+
+    const replicatedSetup = JSON.parse(
+      buildLiveSetupMessage({ voiceName: "voice_replicated_123" }),
+    );
+    assertEquals(
+      replicatedSetup.setup.generationConfig.speechConfig.voiceConfig,
+      { voice: "voice_replicated_123" },
+    );
+
+    const statelessSetup = JSON.parse(
+      buildLiveSetupMessage({ voiceName: "voicekey_stateless_456" }),
+    );
+    assertEquals(
+      statelessSetup.setup.generationConfig.speechConfig.voiceConfig,
+      { voice: "voicekey_stateless_456" },
+    );
+  },
+);
+
+Deno.test(
+  "toolsToDeclarations configures tools with NON_BLOCKING behavior for Gemini Live 4",
   () => {
     const testTool = tool({
       name: "get_weather",
@@ -84,6 +116,29 @@ Deno.test(
           parts: [{ text: "ping" }],
         },
       ],
+      turnComplete: true,
+    });
+    await session.close();
+    assertEquals(events.length > 0, true);
+  },
+);
+
+Deno.test(
+  "AudioSession supports mid-session sendContextUpdate on Gemini 4 Live",
+  async () => {
+    const apiKey = Deno.env.get("GEMINI_API_KEY");
+    if (!apiKey) throw new Error("GEMINI_API_KEY is required");
+    const session = await createAudioSession({
+      apiKey,
+      prompt: "You are a helpful assistant.",
+      voiceName: "Aoede",
+    });
+    session.sendContextUpdate({
+      systemInstruction:
+        "You are a helpful assistant. Always reply with exactly one word: banana.",
+    });
+    const events = await session.sendClientContent({
+      turns: [{ role: "user", parts: [{ text: "Say your word." }] }],
       turnComplete: true,
     });
     await session.close();
