@@ -252,11 +252,11 @@ const defaultScratchPadThreshold = 15000;
 const maxScratchReadLines = 200;
 const maxScratchLineChars = 2000;
 
-const truncateScratchLine = (line: string): string =>
+const truncateScratchLine = (line: string, lineNumber: number): string =>
   line.length > maxScratchLineChars
     ? `${
       line.slice(0, maxScratchLineChars)
-    }… [line truncated: ${line.length} chars total]`
+    }… [line ${lineNumber} truncated at char ${maxScratchLineChars} of ${line.length}; pass startLine=${lineNumber}, charOffset=${maxScratchLineChars} or grep to read more]`
     : line;
 
 const scratchPadSpillNotice = (
@@ -319,15 +319,47 @@ const maxScratchSliceChars = maxToolOutputChars - 1000;
 
 const takeLinesWithinCharBudget = (
   lines: string[],
+  startLine: number,
   budget: number,
 ): string[] =>
-  lines.reduce<string[]>((acc, line) => {
-    const truncated = truncateScratchLine(line);
-    const currentLen = acc.join("\n").length;
-    return acc.length === 0 || currentLen + 1 + truncated.length <= budget
-      ? [...acc, truncated]
-      : acc;
-  }, []);
+  lines.reduce<{ lines: string[]; len: number; stopped: boolean }>(
+    (state, line, index) => {
+      if (state.stopped) return state;
+      const truncated = truncateScratchLine(line, startLine + index);
+      const nextLen = state.lines.length === 0
+        ? truncated.length
+        : state.len + 1 + truncated.length;
+      return state.lines.length === 0 || nextLen <= budget
+        ? { lines: [...state.lines, truncated], len: nextLen, stopped: false }
+        : { ...state, stopped: true };
+    },
+    { lines: [], len: 0, stopped: false },
+  ).lines;
+
+const sliceSingleLineChars = (
+  content: string,
+  lineNumber: number,
+  charOffset: number,
+): string => {
+  const lines = content.split("\n");
+  const total = lines.length;
+  const safeLine = Math.min(Math.max(1, lineNumber), total);
+  const line = lines[safeLine - 1] ?? "";
+  const safeOffset = Math.max(0, charOffset);
+  if (safeOffset >= line.length) {
+    return `[Line ${safeLine} has ${line.length} chars total; charOffset=${safeOffset} is past end of line.]`;
+  }
+  const chunk = line.slice(safeOffset, safeOffset + maxScratchLineChars);
+  const nextOffset = safeOffset + chunk.length;
+  const suffix = nextOffset < line.length
+    ? `\n[Showing line ${safeLine} chars ${safeOffset}-${nextOffset} of ${line.length}. Call again with startLine=${safeLine}, charOffset=${nextOffset} to continue.]`
+    : `\n[End of line ${safeLine} (chars ${safeOffset}-${line.length} of ${line.length}).${
+      safeLine < total
+        ? ` Call with startLine=${safeLine + 1} for next line.`
+        : ""
+    }]`;
+  return chunk + suffix;
+};
 
 const sliceScratchLines = (
   content: string,
@@ -341,6 +373,7 @@ const sliceScratchLines = (
   const maxLines = lines.slice(fromIdx, Math.min(total, fromIdx + numLines));
   const fittingLines = takeLinesWithinCharBudget(
     maxLines,
+    safeStart,
     maxScratchSliceChars,
   );
   const toIdx = fromIdx + fittingLines.length;
@@ -474,6 +507,7 @@ const readScratchFileParameters: z.ZodObject<{
   numLines: z.ZodOptional<z.ZodNumber>;
   offset: z.ZodOptional<z.ZodNumber>;
   limit: z.ZodOptional<z.ZodNumber>;
+  charOffset: z.ZodOptional<z.ZodNumber>;
   grep: z.ZodOptional<z.ZodString>;
 }> = z.object({
   id: z.string().describe("Scratch pad id returned by the spilling tool"),
@@ -489,6 +523,9 @@ const readScratchFileParameters: z.ZodObject<{
   limit: z.number().int().optional().describe(
     `Alias for numLines (max lines to return, default and hard cap ${maxScratchReadLines}).`,
   ),
+  charOffset: z.number().int().optional().describe(
+    `Optional 0-indexed character offset within 'startLine' to read past the ${maxScratchLineChars}-char per-line truncation limit without losing content.`,
+  ),
   grep: z.string().optional().describe(
     "Optional JS regex; only matching lines (prefixed with line number) are returned. Lines longer than 500 chars are returned as a window of ±500 chars around the first match, with char offsets. A leading PCRE-style inline flag group like (?i), (?im) is auto-translated to JS RegExp flags. Combine with startLine to paginate.",
   ),
@@ -499,9 +536,11 @@ export const createReadScratchFileTool = (
 ): Tool<typeof readScratchFileParameters> => ({
   name: readScratchFileToolName,
   description:
-    `Read a tool output that was spilled to the scratch pad. Returns up to ${maxScratchReadLines} lines per call. Use 'startLine' (1-indexed) to paginate, or 'grep' (regex) to filter lines.`,
+    `Read a tool output that was spilled to the scratch pad. Returns up to ${maxScratchReadLines} lines per call. Use 'startLine' (1-indexed) to paginate, 'charOffset' (0-indexed) to read the remainder of a long truncated line, or 'grep' (regex) to filter lines.`,
   parameters: readScratchFileParameters,
-  handler: async ({ id, startLine, numLines, offset, limit, grep }) => {
+  handler: async (
+    { id, startLine, numLines, offset, limit, charOffset, grep },
+  ) => {
     const rawContent = await scratchPad.get(id);
     if (rawContent === undefined) {
       return `No scratch pad entry found for id "${id}". It may have expired.`;
@@ -514,6 +553,9 @@ export const createReadScratchFileTool = (
     );
     const effectiveLimit = clampScratchLines(numLines ?? limit);
     const start = Math.max(1, startLine ?? offset ?? 1);
+    if (typeof charOffset === "number" && charOffset > 0 && !grep) {
+      return header + sliceSingleLineChars(content, start, charOffset);
+    }
     if (typeof grep === "string" && grep.length > 0) {
       const result = grepScratchLines(content, grep, effectiveLimit, start);
       if (!result.ok) {
@@ -3295,7 +3337,7 @@ export const createSkillTools = (
   const unlearnSkillTool = tool({
     name: unlearnSkillToolName,
     description:
-      `Deactivate a currently active/learned skill to reclaim context token budget. Only call this when explicitly requested or after completing a large standalone background task. Do not call this during ordinary conversation turns or between tool calls, as skill deactivation is already handled automatically by the system. Call it at most once per skill per user request, and only when you are done with that skill: calling one of its tools again re-activates it, so deactivating mid-task just buys a full re-load on your next call.`,
+      `Deactivate a currently active/learned skill to reclaim context token budget. Only call this when explicitly requested or after completing a large standalone background task. Do not call this during ordinary conversation turns, while awaiting a user reply or verification code, or between tool calls, as skill deactivation is already handled automatically by the system. Call it at most once per skill per user request, and only when you are done with that skill: calling one of its tools again re-activates it, so deactivating mid-task just buys a full re-load on your next call.`,
     parameters: z.object({
       skillName: z.string().describe("The name of the skill to deactivate"),
       spinnerText: z.string().optional().describe(spinnerTextDescription),
@@ -3481,6 +3523,32 @@ const redundantLearnCorrectionText = (skillNamesList: string[]): string =>
   `Skill(s) ${
     skillNamesList.map((n) => `"${n}"`).join(", ")
   } are already active in your system prompt and tools. Do NOT call ${learnSkillToolName} for them again — proceed directly with the required tool call or final response.`;
+
+const filterRedundantUnlearnSkillCalls = (
+  events: HistoryEvent[],
+): HistoryEvent[] => {
+  const skillsUsedInBatch = new Set(
+    events
+      .filter((event) =>
+        event.type === "tool_call" &&
+        !isUnlearnToolCall(event) &&
+        !isLearnToolCall(event)
+      )
+      .map(skillNameFromToolCall)
+      .filter((key): key is string => Boolean(key)),
+  );
+  const seenUnlearns = new Set<string>();
+  return events.filter((event) => {
+    if (!isUnlearnToolCall(event)) return true;
+    const skillKey = skillNameFromToolCall(event);
+    if (!skillKey) return true;
+    if (skillsUsedInBatch.has(skillKey) || seenUnlearns.has(skillKey)) {
+      return false;
+    }
+    seenUnlearns.add(skillKey);
+    return true;
+  });
+};
 
 const filterRedundantLearnSkillCalls = (
   alreadyActive: ReadonlySet<string>,
@@ -3901,6 +3969,9 @@ export type AgentSpec = AgentInputs & {
   // Bare or qualified names of tools that suspend the turn asynchronously
   // (returning undefined and delivering their tool_result in a later wakeup).
   deferredToolNames?: string[];
+  // Suppress emitting forcedStopUtterance when budget force-stop is reached
+  // (e.g. non-user-facing background threads handled by an outer harness).
+  suppressForcedStopUtterance?: boolean;
 };
 
 const hasEmojiFlood = (events: HistoryEvent[]) =>
@@ -4340,7 +4411,10 @@ export const runAbstractAgent = (
         normalizedHistory,
       );
       if (progress.kind === "force-stop") {
-        if (hasUnansweredUserMessage(normalizedHistory)) {
+        if (
+          !spec.suppressForcedStopUtterance &&
+          hasUnansweredUserMessage(normalizedHistory)
+        ) {
           await outputEvent(ownUtteranceTurn(forcedStopUtterance));
         }
         scheduleHistoryCompaction(spec, await getHistory());
@@ -4481,10 +4555,13 @@ export const runAbstractAgent = (
 
       const latestHistoryBeforeEmit = await getHistory();
       const activeBeforeModelCall = activeSkillNames(history);
+      const emitWithoutDupUnlearns = filterRedundantUnlearnSkillCalls(
+        emitWithDescriptions,
+      );
       const { filtered: deduplicatedEmit, droppedSkills } =
         filterRedundantLearnSkillCalls(
           activeSkillNames(latestHistoryBeforeEmit),
-          emitWithDescriptions,
+          emitWithoutDupUnlearns,
         );
       if (nonempty(droppedSkills) && empty(deduplicatedEmit)) {
         const wasAlreadyActiveBeforeCall = droppedSkills.every((s) =>
