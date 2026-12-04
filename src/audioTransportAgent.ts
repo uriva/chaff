@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { context, type Injection } from "@uri/inject";
 import {
   accessHistory,
   accessOutputEvent,
@@ -18,12 +19,24 @@ import {
 } from "./agent.ts";
 import type { DuplexEndpoint } from "./duplex.ts";
 import {
+  type AudioSession,
   type AudioSessionConfig,
   type AudioSessionEvent,
   createAudioSession,
   type LiveAudioChunk,
 } from "./geminiLiveSession.ts";
 import { accessGeminiToken } from "./gemini.ts";
+
+export type AudioSessionFactory = (
+  config: AudioSessionConfig,
+) => Promise<AudioSession>;
+
+const audioSessionFactoryContext: Injection<() => AudioSessionFactory> =
+  context(() => createAudioSession);
+export const injectCreateAudioSession: Injection<
+  () => AudioSessionFactory
+>["inject"] = audioSessionFactoryContext.inject;
+const accessCreateAudioSession = () => audioSessionFactoryContext.access();
 
 export const runAudioTransportAgent = async (
   spec: AgentSpec,
@@ -273,19 +286,64 @@ export const emitSpokenUtteranceIfOpen = (
 };
 
 const audioToolTimeoutMs = 60_000;
+const closeToolDrainTimeoutMs = 15_000;
+const terminalCallToolName = "end_call";
+
+type AudioToolCoordinator = {
+  trackNonTerminal: (promise: Promise<void>) => Promise<void>;
+  trackTerminal: (promise: Promise<void>) => Promise<void>;
+  waitForNonTerminal: (timeoutMs?: number) => Promise<void>;
+  waitForAll: (timeoutMs?: number) => Promise<void>;
+};
+
+const waitForPendingSet = async (
+  pending: Set<Promise<void>>,
+  timeoutMs: number,
+) => {
+  if (pending.size === 0) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, timeoutMs);
+  });
+  const drain = (async () => {
+    while (pending.size > 0) {
+      await Promise.allSettled([...pending]);
+    }
+  })();
+  try {
+    await Promise.race([drain, deadline]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+};
+
+const createAudioToolCoordinator = (): AudioToolCoordinator => {
+  const inFlightNonTerminal = new Set<Promise<void>>();
+  const inFlightAll = new Set<Promise<void>>();
+  const track = (sets: Set<Promise<void>>[], promise: Promise<void>) => {
+    sets.forEach((set) => set.add(promise));
+    return promise.finally(() => {
+      sets.forEach((set) => set.delete(promise));
+    });
+  };
+  return {
+    trackNonTerminal: (promise) =>
+      track([inFlightNonTerminal, inFlightAll], promise),
+    trackTerminal: (promise) => track([inFlightAll], promise),
+    waitForNonTerminal: (timeoutMs = closeToolDrainTimeoutMs) =>
+      waitForPendingSet(inFlightNonTerminal, timeoutMs),
+    waitForAll: (timeoutMs = closeToolDrainTimeoutMs) =>
+      waitForPendingSet(inFlightAll, timeoutMs),
+  };
+};
 
 const respondWithError = (
   session: Awaited<ReturnType<typeof createAudioSession>>,
-  sessionOutput: AudioSessionEvent[],
+  toolCalls: Extract<AudioSessionEvent, { type: "tool_call" }>[],
   respondedGeminiIds: Set<string>,
   errorMsg: string,
 ) => {
-  for (
-    const tc of sessionOutput.filter(
-      (ev): ev is Extract<AudioSessionEvent, { type: "tool_call" }> =>
-        ev.type === "tool_call",
-    )
-  ) {
+  for (const tc of toolCalls) {
     if (!respondedGeminiIds.has(tc.id)) {
       session.respondToToolCall({
         id: tc.id,
@@ -297,41 +355,34 @@ const respondWithError = (
   }
 };
 
-const resolveToolCalls = async (
+const runToolCallBatch = async (
   session: Awaited<ReturnType<typeof createAudioSession>>,
   // deno-lint-ignore no-explicit-any
   tools: Tool<any>[],
-  sessionOutput: AudioSessionEvent[],
-  skills: Skill[] = [],
-  outputEvent: (event: HistoryEvent) => Promise<void> = accessOutputEvent,
+  toolCalls: Extract<AudioSessionEvent, { type: "tool_call" }>[],
+  skills: Skill[],
+  outputEvent: (event: HistoryEvent) => Promise<void>,
   scratchPad?: AgentSpec["toolOutputScratchPad"],
 ) => {
+  if (toolCalls.length === 0) return;
   const geminiIdByHistoryId = new Map<string, string>();
   const respondedGeminiIds = new Set<string>();
-  const toolCallEvents = sessionOutput
-    .filter((e): e is Extract<AudioSessionEvent, { type: "tool_call" }> =>
-      e.type === "tool_call"
-    )
-    .map((e) => {
-      const event = toolUseTurnWithMetadata(
-        { id: e.id, name: e.name, args: e.args },
-        undefined,
-      );
-      geminiIdByHistoryId.set(event.id, e.id);
-      return event;
-    });
-  if (toolCallEvents.length === 0) return;
-  const toolNames = sessionOutput
-    .filter((e): e is Extract<AudioSessionEvent, { type: "tool_call" }> =>
-      e.type === "tool_call"
-    )
-    .map((e) => e.name);
+  const toolCallEvents = toolCalls.map((e) => {
+    const event = toolUseTurnWithMetadata(
+      { id: e.id, name: e.name, args: e.args },
+      undefined,
+    );
+    geminiIdByHistoryId.set(event.id, e.id);
+    return event;
+  });
+  const toolNames = toolCalls.map((e) => e.name);
   console.log(
     `[audio-tool] resolveToolCalls start: ${toolCallEvents.length} calls: ${
       toolNames.join(", ")
     }`,
   );
   const startTime = Date.now();
+  let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
   try {
     await Promise.race([
       injectOutputEvent(safeOutputEvent(outputEvent))(
@@ -342,12 +393,8 @@ const resolveToolCalls = async (
               const geminiId = geminiIdByHistoryId.get(event.toolCallId!);
               const id = geminiId ?? event.toolCallId!;
               respondedGeminiIds.add(id);
-              const toolCall = sessionOutput.find((e) =>
-                e.type === "tool_call" && e.id === id
-              );
-              const name = toolCall && "name" in toolCall
-                ? toolCall.name
-                : "unknown";
+              const toolCall = toolCalls.find((e) => e.id === id);
+              const name = toolCall ? toolCall.name : "unknown";
               console.log(
                 `[audio-tool] tool result for ${name} after ${
                   Date.now() - startTime
@@ -365,12 +412,12 @@ const resolveToolCalls = async (
           scratchPad,
         ),
       )(toolCallEvents),
-      new Promise<never>((_, reject) =>
-        setTimeout(
+      new Promise<never>((_, reject) => {
+        timeoutHandle = setTimeout(
           () => reject(new Error("Tool execution timed out")),
           audioToolTimeoutMs,
-        )
-      ),
+        );
+      }),
     ]);
     console.log(
       `[audio-tool] resolveToolCalls completed in ${Date.now() - startTime}ms`,
@@ -383,10 +430,67 @@ const resolveToolCalls = async (
     );
     respondWithError(
       session,
-      sessionOutput,
+      toolCalls,
       respondedGeminiIds,
       `Error: ${e instanceof Error ? e.message : String(e)}`,
     );
+  } finally {
+    if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
+  }
+};
+
+const resolveToolCalls = async (
+  session: Awaited<ReturnType<typeof createAudioSession>>,
+  // deno-lint-ignore no-explicit-any
+  tools: Tool<any>[],
+  sessionOutput: AudioSessionEvent[],
+  skills: Skill[] = [],
+  outputEvent: (event: HistoryEvent) => Promise<void> = accessOutputEvent,
+  scratchPad?: AgentSpec["toolOutputScratchPad"],
+  coordinator?: AudioToolCoordinator,
+  isClosed?: () => boolean,
+) => {
+  const toolCalls = sessionOutput.filter(
+    (e): e is Extract<AudioSessionEvent, { type: "tool_call" }> =>
+      e.type === "tool_call",
+  );
+  if (toolCalls.length === 0) return;
+  const nonTerminalCalls = toolCalls.filter((e) =>
+    e.name !== terminalCallToolName
+  );
+  const terminalCalls = toolCalls.filter((e) =>
+    e.name === terminalCallToolName
+  );
+  if (nonTerminalCalls.length > 0) {
+    const nonTerminalRun = runToolCallBatch(
+      session,
+      tools,
+      nonTerminalCalls,
+      skills,
+      outputEvent,
+      scratchPad,
+    );
+    await (coordinator
+      ? coordinator.trackNonTerminal(nonTerminalRun)
+      : nonTerminalRun);
+  }
+  if (terminalCalls.length > 0) {
+    const runTerminal = async () => {
+      if (coordinator) {
+        await coordinator.waitForNonTerminal();
+      }
+      if (isClosed?.()) return;
+      await runToolCallBatch(
+        session,
+        tools,
+        terminalCalls,
+        skills,
+        outputEvent,
+        scratchPad,
+      );
+    };
+    const terminalRun = runTerminal();
+    await (coordinator ? coordinator.trackTerminal(terminalRun) : terminalRun);
   }
 };
 const emitNonUtteranceEvents = async (
@@ -411,7 +515,8 @@ const reconnectWindowMs = 60_000;
 const reconnectBaseDelayMs = 500;
 const reconnectMaxDelayMs = 8_000;
 
-const maxSkillInstructionChars = 1200;
+const maxSkillInstructionChars = 800;
+const maxOtherSkillDescriptionChars = 120;
 
 export const formatAudioSkillsPrompt = (
   skills?: AgentSpec["skills"],
@@ -443,9 +548,10 @@ export const formatAudioSkillsPrompt = (
       otherSkills
         .map((s) => {
           const tools = s.tools.map((t) => t.name).join(", ");
-          return `- ${s.name}: ${s.description}${
-            tools ? ` (Tools: ${tools})` : ""
-          }`;
+          const desc = s.description.length > maxOtherSkillDescriptionChars
+            ? `${s.description.slice(0, maxOtherSkillDescriptionChars)}...`
+            : s.description;
+          return `- ${s.name}: ${desc}${tools ? ` (Tools: ${tools})` : ""}`;
         })
         .join("\n")
     : "";
@@ -587,12 +693,11 @@ const buildAudioSystemPrompt = (
   historyPrompt: string,
 ): string => {
   const skillsPrompt = formatAudioSkillsPrompt(spec.skills);
-  const sanitizedPrompt = sanitizeAudioSystemPrompt(
-    spec.conversationContext
-      ? `${spec.prompt}\n\n${spec.conversationContext}`
-      : spec.prompt,
-  );
-  return `${sanitizedPrompt}${historyPrompt}${skillsPrompt}\n\n${invisibleToolUseInstruction}\n\nIn this live audio session, if background noise or an irrelevant sound occurs and you have nothing to say, stay completely silent by replying with an empty string. Once the conversation language is established, stay strictly in that language throughout the call — telephone audio has narrow bandwidth, so never switch to an unrelated foreign language (such as German or Spanish) unless the caller explicitly asks you to switch languages.`;
+  const basePrompt = sanitizeAudioSystemPrompt(spec.prompt);
+  const conversationTail = spec.conversationContext
+    ? `\n\n${sanitizeAudioSystemPrompt(spec.conversationContext)}`
+    : "";
+  return `${basePrompt}${historyPrompt}${skillsPrompt}${conversationTail}\n\n${invisibleToolUseInstruction}\n\nIn this live audio session, if background noise or an irrelevant sound occurs and you have nothing to say, stay completely silent by replying with an empty string. Once the conversation language is established, stay strictly in that language throughout the call — telephone audio has narrow bandwidth, so never switch to an unrelated foreign language (such as German or Spanish) unless the caller explicitly asks you to switch languages.`;
 };
 
 const mergeAudioSkills = (
@@ -619,6 +724,7 @@ const createSessionConfig = (
     reconnect: () => void;
     sessionGeneration: number;
     flushPendingUtterance: () => void;
+    toolCoordinator: AudioToolCoordinator;
   },
   historyPrompt: string = "",
 ): AudioSessionConfig => {
@@ -671,6 +777,8 @@ const createSessionConfig = (
         outputEvent,
         sessionOutput,
         wasInterrupted,
+        state.toolCoordinator,
+        () => state.isClosed,
       ).catch((e) => console.error("processTurnOutput error:", e));
     },
   });
@@ -708,6 +816,8 @@ const processTurnOutput = async (
   outputEvent: (event: HistoryEvent) => Promise<void>,
   sessionOutput: AudioSessionEvent[],
   wasInterrupted: boolean,
+  toolCoordinator?: AudioToolCoordinator,
+  isClosed?: () => boolean,
 ) => {
   const safeEmit = safeOutputEvent(outputEvent);
   const heard = transcriptOf(sessionOutput, "input_transcript");
@@ -730,6 +840,8 @@ const processTurnOutput = async (
     spec.skills ?? [],
     safeEmit,
     spec.toolOutputScratchPad,
+    toolCoordinator,
+    isClosed,
   );
 };
 
@@ -773,6 +885,7 @@ export const runAudioAgentLoop = async (
     resolveLoop: undefined as (() => void) | undefined,
     sessionGeneration: 0,
     flushPendingUtterance: () => {},
+    toolCoordinator: createAudioToolCoordinator(),
     reconnect: () => {
       if (state.isClosed || state.isReconnecting) return;
       const now = Date.now();
@@ -812,7 +925,7 @@ export const runAudioAgentLoop = async (
               return;
             }
             state.sessionGeneration++;
-            createAudioSession(
+            accessCreateAudioSession()(
               createSessionConfig(
                 typedSpec,
                 endpoint,
@@ -844,7 +957,7 @@ export const runAudioAgentLoop = async (
     },
   };
 
-  state.session = await createAudioSession(
+  state.session = await accessCreateAudioSession()(
     createSessionConfig(typedSpec, endpoint, outputEvent, state, historyPrompt),
   );
   console.log("[audio] session created");
@@ -892,6 +1005,7 @@ export const runAudioAgentLoop = async (
           state.isClosed = true;
           state.flushPendingUtterance();
           await state.session?.close();
+          await state.toolCoordinator.waitForAll();
           resolve();
           return;
         }

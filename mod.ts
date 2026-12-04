@@ -18,7 +18,11 @@ import {
   searchPastHistoryTool,
 } from "./src/agent.ts";
 import { anthropicAgentCaller } from "./src/anthropicAgent.ts";
-import { runAudioTransportAgent } from "./src/audioTransportAgent.ts";
+import {
+  type AudioSessionFactory,
+  injectCreateAudioSession,
+  runAudioTransportAgent,
+} from "./src/audioTransportAgent.ts";
 import { geminiAgentCaller, prepareGeminiHistory } from "./src/geminiAgent.ts";
 import { validateZodSchema } from "./src/gemini.ts";
 import { inspectMediaUrlTool } from "./src/inspectMediaTool.ts";
@@ -372,8 +376,10 @@ export {
   safetyWarningText,
   type TokenUsage,
 } from "./src/geminiAgent.ts";
+export { type AudioSessionFactory, injectCreateAudioSession };
 export {
   type AudioSession,
+  type AudioSessionConfig,
   type AudioSessionEvent,
   type ClientContentParams,
   type ClientContentPart,

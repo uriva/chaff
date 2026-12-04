@@ -216,6 +216,7 @@ export type AudioSession = {
 
 export const maxLiveSetupBytes = 65_000;
 const maxCompactToolDescriptionChars = 200;
+const minDeclarationsBeforeTrimmingPrompt = 36;
 const minPromptCharsBeforePoppingTools = 16_000;
 const maxPreservedPromptTailChars = 22_000;
 
@@ -277,6 +278,15 @@ const fitPromptAndDeclarationsToBudget = (
 
   if (byteLength > maxBytes && currentDecls.length > 0) {
     currentDecls = currentDecls.map(compactDeclaration);
+    serialized = buildJson(currentPrompt, currentDecls);
+    byteLength = utf8ByteLength(serialized);
+  }
+
+  while (
+    byteLength > maxBytes &&
+    currentDecls.length > minDeclarationsBeforeTrimmingPrompt
+  ) {
+    currentDecls.pop();
     serialized = buildJson(currentPrompt, currentDecls);
     byteLength = utf8ByteLength(serialized);
   }
