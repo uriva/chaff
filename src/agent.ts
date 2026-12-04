@@ -2276,6 +2276,11 @@ const isBareNoResponse = (event: HistoryEvent): boolean =>
   (noResponsePattern.test(event.text.trim()) ||
     (event.text.trim() !== "" && stripsToEmpty(event)));
 
+const isExplicitNoResponseOutput = (output: HistoryEvent[]): boolean =>
+  output.some((event) =>
+    isOwnTextEvent(event) && noResponsePattern.test(event.text.trim())
+  );
+
 const cleanNoResponseSuffix = (event: HistoryEvent): HistoryEvent => {
   if (!isOwnTextEvent(event)) return event;
   return { ...event, text: event.text.replace(noResponseSuffixPattern, "") };
@@ -2825,12 +2830,13 @@ export const omittedToolMediaNoticePrefix = "[Previously viewed media omitted:";
 const mediaAttachmentDedupeKeys = (
   attachments: MediaAttachment[],
 ): string[] =>
-  attachments.flatMap((att) => [
-    ...(att.caption?.trim() ? [`caption:${att.caption.trim()}`] : []),
-    ...(att.kind === "file" && att.fileUri.trim()
+  attachments.flatMap((att) =>
+    att.caption?.trim()
+      ? [`caption:${att.caption.trim()}`]
+      : att.kind === "file" && att.fileUri.trim()
       ? [`uri:${att.fileUri.trim()}`]
-      : []),
-  ]);
+      : []
+  );
 
 const formatOmittedToolMediaNotice = (
   attachments: MediaAttachment[],
@@ -2842,6 +2848,33 @@ const formatOmittedToolMediaNotice = (
       } (${att.mimeType})`
     ).join(", ")
   } — re-read or inspect again if needed]`;
+
+const toolCallResponseId = (event: HistoryEvent): string | undefined => {
+  if (event.type !== "tool_call" || !isRecord(event.modelMetadata)) {
+    return undefined;
+  }
+  const respId = event.modelMetadata.responseId;
+  return typeof respId === "string" && respId.trim() ? respId : undefined;
+};
+
+const unreadTrailingBatchCallIds = (events: HistoryEvent[]): Set<string> => {
+  const lastEvent = events[events.length - 1];
+  if (!lastEvent || lastEvent.type !== "tool_result" || !lastEvent.toolCallId) {
+    return new Set();
+  }
+  const lastCall = events.findLast(
+    (e) => e.type === "tool_call" && e.id === lastEvent.toolCallId,
+  );
+  const respId = lastCall ? toolCallResponseId(lastCall) : undefined;
+  if (!respId) return new Set();
+  return new Set(
+    events
+      .filter((e): e is Extract<HistoryEvent, { type: "tool_call" }> =>
+        e.type === "tool_call" && toolCallResponseId(e) === respId
+      )
+      .map((e) => e.id),
+  );
+};
 
 export const pruneOldToolResultMedia = (
   events: HistoryEvent[],
@@ -2856,15 +2889,26 @@ export const pruneOldToolResultMedia = (
   );
   if (empty(mediaToolResultIndices)) return events;
 
+  const lastNonToolResultIdx = events.findLastIndex(
+    (e) => e.type !== "tool_result",
+  );
+  const trailingBatchCallIds = unreadTrailingBatchCallIds(events);
   const seenKeys = new Set<string>();
   const keptIndices = new Set<number>();
   [...mediaToolResultIndices].reverse().forEach((idx) => {
     const ev = events[idx];
     if (ev.type !== "tool_result" || !ev.attachments) return;
+    const isUnreadTrailingResult = idx > lastNonToolResultIdx ||
+      Boolean(ev.toolCallId && trailingBatchCallIds.has(ev.toolCallId));
     const keys = mediaAttachmentDedupeKeys(ev.attachments);
-    const isSuperseded = nonempty(keys) && keys.some((k) => seenKeys.has(k));
+    const isSuperseded = !isUnreadTrailingResult &&
+      nonempty(keys) &&
+      keys.some((k) => seenKeys.has(k));
     keys.forEach((k) => seenKeys.add(k));
-    if (!isSuperseded && keptIndices.size < maxRetained) {
+    if (
+      isUnreadTrailingResult ||
+      (!isSuperseded && keptIndices.size < maxRetained)
+    ) {
       keptIndices.add(idx);
     }
   });
@@ -3993,7 +4037,7 @@ export const unansweredUserCorrectionText =
   "[SYSTEM NOTICE]: The user is waiting for a response to their message, but you have not yet sent a reply or taken action. Please proceed to answer the user's request or take the next required action now.";
 
 export const unaddressedToolResultCorrectionText =
-  `[SYSTEM NOTICE]: You just received a tool result and have not yet acted on it or replied to the user (and no background tools are pending). Please process the tool result and take the next required action or respond to the user now — or explicitly call the ${doNothingToolName} tool with a reason if no further action is needed.`;
+  `[SYSTEM NOTICE]: You just received a tool result and have not yet acted on it or replied to the user (and no background tools are pending). Please process the tool result and take the next required action or respond to the user now — or output exactly ${noResponseTag} if no further action is needed.`;
 
 export const safetyWarningText =
   "I am sorry, but I cannot fulfill this request as it violates content safety guidelines.";
@@ -4502,6 +4546,7 @@ export const runAbstractAgent = (
 
       const needsUserReply = hasUnacknowledgedUserMessage(normalizedHistory);
       const needsToolFollowup = !needsUserReply &&
+        !isExplicitNoResponseOutput(modelResponse) &&
         hasUnaddressedToolResult(history, normalizedHistory);
       if (
         emitWithDescriptions.some((e) => e.type === "do_nothing") &&

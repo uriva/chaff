@@ -225,3 +225,130 @@ Deno.test("isMediaUrlAlreadyVisibleInHistory allows re-inspecting a media URL on
     "Recent retained tool image must still be treated as visible",
   );
 });
+
+Deno.test("runAgent preserves all images in an unread parallel tool_result batch before pruning on later turns", async () => {
+  const history: HistoryEvent[] = [
+    participantUtteranceTurn({ name: "user", text: "inspect all 6 pages" }),
+  ];
+  const pages = ["page-1", "page-2", "page-3", "page-4", "page-5", "page-6"];
+  const readImageTool = tool({
+    name: "read_image",
+    description: "Read image.",
+    parameters: z.object({ name: z.string() }),
+    handler: ({ name }) =>
+      Promise.resolve({
+        result: `Image read successfully: /work/${name}.png`,
+        attachments: [makeGcsImageAttachment(name)],
+      }),
+  });
+  const observedCaptionsPerIter: string[][] = [];
+  let iter = 0;
+
+  await injectCallModel((events) => {
+    iter++;
+    const visibleCaptions = events
+      .filter((e): e is Extract<HistoryEvent, { type: "tool_result" }> =>
+        e.type === "tool_result" && (e.attachments ?? []).length > 0
+      )
+      .flatMap((e) => (e.attachments ?? []).map((a) => a.caption ?? ""));
+    observedCaptionsPerIter.push(visibleCaptions);
+    if (iter === 1) {
+      return Promise.resolve(
+        pages.map((name, idx) =>
+          toolUseTurnWithMetadata(
+            { id: `call-p-${idx}`, name: "read_image", args: { name } },
+            {
+              type: "gemini",
+              responseId: "resp-parallel-batch",
+              thoughtSignature: `sig-${idx}`,
+            },
+          )
+        ),
+      );
+    }
+    if (iter === 2) {
+      return Promise.resolve([
+        toolUseTurnWithMetadata(
+          { id: "call-after", name: "read_image", args: { name: "page-7" } },
+          {
+            type: "gemini",
+            responseId: "resp-after",
+            thoughtSignature: "sig-after",
+          },
+        ),
+      ]);
+    }
+    return Promise.resolve([ownUtteranceTurn("Inspected all pages.")]);
+  })(async () => {
+    await agentDeps(history)(runAgent)({
+      maxIterations: 10,
+      tools: [readImageTool],
+      prompt: "You are a helpful assistant.",
+      timezoneIANA: "UTC",
+    });
+  })();
+
+  assertEquals(
+    observedCaptionsPerIter[1],
+    pages.map((p) => `/work/${p}.jpg`),
+    "All 6 parallel read_image results must be visible to the model on the immediately following iteration",
+  );
+  assertEquals(
+    observedCaptionsPerIter[2].length,
+    maxRetainedToolResultMediaEvents,
+    "After the parallel batch has been seen, older images should prune back to maxRetainedToolResultMediaEvents",
+  );
+});
+
+Deno.test("projectHistoryToModelContext does not collapse distinct file paths that share identical content-hashed URI", async () => {
+  const sharedUri =
+    "https://storage.googleapis.com/example-bucket/shared-content-hash.png";
+  const rawHistory: HistoryEvent[] = [
+    participantUtteranceTurn({ name: "user", text: "compare page 1 and 2" }),
+    toolUseTurn({
+      id: "call-1",
+      name: "read_image",
+      args: { path: "/work/page-1.png" },
+    }),
+    toolUseTurn({
+      id: "call-2",
+      name: "read_image",
+      args: { path: "/work/page-2.png" },
+    }),
+    toolResultTurn({
+      toolCallId: "call-1",
+      result: "Image read successfully: /work/page-1.png",
+      attachments: [{
+        kind: "file",
+        mimeType: "image/png",
+        fileUri: sharedUri,
+        caption: "/work/page-1.png",
+        renderInline: true,
+      }],
+    }),
+    toolResultTurn({
+      toolCallId: "call-2",
+      result: "Image read successfully: /work/page-2.png",
+      attachments: [{
+        kind: "file",
+        mimeType: "image/png",
+        fileUri: sharedUri,
+        caption: "/work/page-2.png",
+        renderInline: true,
+      }],
+    }),
+  ];
+
+  const projected = await projectHistoryToModelContext({
+    rawHistory,
+    timezoneIANA: "UTC",
+  });
+  const withAttachments = projected.filter(
+    (e): e is Extract<HistoryEvent, { type: "tool_result" }> =>
+      e.type === "tool_result" && (e.attachments ?? []).length > 0,
+  );
+  assertEquals(
+    withAttachments.map((e) => e.attachments?.[0]?.caption),
+    ["/work/page-1.png", "/work/page-2.png"],
+  );
+});

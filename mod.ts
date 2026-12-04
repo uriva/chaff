@@ -367,9 +367,12 @@ export {
 } from "./src/gemini.ts";
 export { ThinkingLevel } from "@google/genai";
 export {
+  clearGeminiModelTimeoutCooldowns,
+  defaultGeminiModelTimeoutCooldownMs,
   getOversizedMediaText,
   injectGeminiErrorLogger,
   injectGeminiModelCallTimeoutMs,
+  injectGeminiModelTimeoutCooldownMs,
   injectGeminiSdkExchange,
   injectPromptBlockedLogger,
   injectTokenUsage,

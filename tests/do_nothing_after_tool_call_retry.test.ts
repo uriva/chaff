@@ -498,3 +498,70 @@ Deno.test(
     );
   },
 );
+
+Deno.test(
+  "runAgent - respects explicit [no response] tag after post-utterance tool_result without nudging",
+  async () => {
+    const now = Date.now();
+    const history: HistoryEvent[] = [
+      {
+        ...participantUtteranceTurn({
+          name: "user",
+          text:
+            "Handle issues in the background and only ping me if action is needed.",
+        }),
+        timestamp: now - 4000,
+      },
+      {
+        ...ownUtteranceTurn("Handling in the background."),
+        timestamp: now - 3000,
+      },
+      {
+        type: "tool_call",
+        id: "call-bg",
+        name: "test_tool",
+        parameters: {},
+        description: "Running background task",
+        isOwn: true,
+        timestamp: now - 2000,
+      },
+      {
+        type: "tool_result",
+        id: "res-bg",
+        toolCallId: "call-bg",
+        result: "Task completed cleanly. No user action needed.",
+        isOwn: true,
+        timestamp: now - 1000,
+      },
+    ];
+
+    let turnCount = 0;
+    const fakeCallModel = (): Promise<HistoryEvent[]> => {
+      turnCount++;
+      return Promise.resolve([ownUtteranceTurn("[no response]")]);
+    };
+
+    await injectCallModel(fakeCallModel)(async () => {
+      await agentDeps(history)(runAgent)({
+        maxIterations: 10,
+        tools: [someTool],
+        prompt: "You handle background tasks silently unless action is needed.",
+        timezoneIANA: "UTC",
+      });
+    })();
+
+    assertEquals(
+      turnCount,
+      1,
+      "Expected explicit [no response] after post-utterance tool_result to exit on turn 1 without nudging",
+    );
+    assertEquals(
+      history.filter((e) => e.type === "own_utterance").length,
+      1,
+    );
+    assertEquals(
+      history.filter((e) => e.type === "do_nothing").length,
+      1,
+    );
+  },
+);

@@ -38,6 +38,7 @@ import {
   formatExternalEvent,
   formatSystemNotification,
   generateId,
+  generateTimestamp,
   getStreamChunk,
   getStreamThinkingChunk,
   type HistoryEventWithMetadata,
@@ -305,6 +306,20 @@ export const stripExpiredFile = (
 const modelCallTimeoutMs: Injection<() => number> = context(() => 60_000);
 
 export const injectGeminiModelCallTimeoutMs = modelCallTimeoutMs.inject;
+
+export const defaultGeminiModelTimeoutCooldownMs = 2 * 60 * 1000;
+
+const modelTimeoutCooldownMs: Injection<() => number> = context(
+  () => defaultGeminiModelTimeoutCooldownMs,
+);
+
+export const injectGeminiModelTimeoutCooldownMs = modelTimeoutCooldownMs.inject;
+
+const geminiModelTimeoutCooldownUntil = new Map<string, number>();
+
+export const clearGeminiModelTimeoutCooldowns = (): void => {
+  geminiModelTimeoutCooldownUntil.clear();
+};
 
 const errorDetails = (error: unknown) => {
   const status = (error && typeof error === "object" && "status" in error)
@@ -670,27 +685,54 @@ const fallbackModelRetry = conditionalRetryExponential(isRetryableError)(
   withTimeout(rawCallGemini),
 );
 
+const isModelInTimeoutCooldown = (model: string): boolean => {
+  const until = geminiModelTimeoutCooldownUntil.get(model);
+  if (until === undefined) return false;
+  if (generateTimestamp() < until) return true;
+  geminiModelTimeoutCooldownUntil.delete(model);
+  return false;
+};
+
 const callGemini = (
   req: GenerateContentParameters,
   disableStreaming?: boolean,
-): Promise<GeminiOutput> =>
-  callGeminiWithRetry({ req, disableStreaming }).catch((err: unknown) => {
-    // INVALID_ARGUMENT is nominally a client error, but Gemini intermittently
-    // rejects valid requests with it during serving incidents — one attempt on
-    // the alternate model recovers those runs; a genuinely malformed request
-    // just 400s once more and propagates.
-    if (
-      !isRetryableError(err) && !isSyntheticTimeoutError(err) &&
-      !isInvalidArgumentError(normalizeError(err))
-    ) throw err;
+): Promise<GeminiOutput> => {
+  const alternate = alternateGeminiModelVersion(req.model);
+  if (alternate !== req.model && isModelInTimeoutCooldown(req.model)) {
+    console.warn(
+      `[gemini-step] model=${req.model} in timeout cooldown; routing directly to fallback=${alternate}`,
+    );
     return fallbackModelRetry({
-      req: {
-        ...req,
-        model: alternateGeminiModelVersion(req.model),
-      },
+      req: { ...req, model: alternate },
       disableStreaming,
     });
-  });
+  }
+  return callGeminiWithRetry({ req, disableStreaming }).catch(
+    (err: unknown) => {
+      // INVALID_ARGUMENT is nominally a client error, but Gemini intermittently
+      // rejects valid requests with it during serving incidents — one attempt on
+      // the alternate model recovers those runs; a genuinely malformed request
+      // just 400s once more and propagates.
+      if (
+        !isRetryableError(err) && !isSyntheticTimeoutError(err) &&
+        !isInvalidArgumentError(normalizeError(err))
+      ) throw err;
+      if (isSyntheticTimeoutError(err) && alternate !== req.model) {
+        geminiModelTimeoutCooldownUntil.set(
+          req.model,
+          generateTimestamp() + modelTimeoutCooldownMs.access(),
+        );
+      }
+      return fallbackModelRetry({
+        req: {
+          ...req,
+          model: alternate,
+        },
+        disableStreaming,
+      });
+    },
+  );
+};
 
 const actionToTool = ({ name, description, parameters }: Tool<ZodType>) => ({
   name,
