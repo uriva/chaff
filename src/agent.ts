@@ -2578,7 +2578,9 @@ const digestStalePlainThought = (
   if (e.type !== "own_thought") return e;
   if (e.modelMetadata) return e;
   if (isCompactedSummaryText(e.text)) return e;
-  if (Date.now() - e.timestamp <= stalePlainThoughtRetentionMs) return e;
+  if (generateTimestamp() - e.timestamp <= stalePlainThoughtRetentionMs) {
+    return e;
+  }
   if (e.timestamp < lastParticipantTimestamp) return e;
   return { ...e, text: stalePlainThoughtDigest(e.text, e.timestamp) };
 };
