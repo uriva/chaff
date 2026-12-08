@@ -83,6 +83,9 @@ export const turnTimeBudgetWrapUpThought =
   `${stopThoughtPrefix} I have reached the execution time budget for this turn, so I should stop further exploratory tool calls immediately and conclude now with my best current findings or result.`;
 export const turnIterationBudgetWrapUpThought =
   `${stopThoughtPrefix} I have reached the maximum iteration budget for this turn, so I should stop further exploratory tool calls immediately and conclude now with my best current findings or result.`;
+export const toolsDisabledSystemInstruction =
+  "\n\n[Tools are disabled for this turn. Do not call any tools; respond directly in plain text with your best current findings.]";
+const maxDisabledToolCallRetries = 1;
 export const forcedStopUtterance =
   "I'm sorry, I have been working on this for some time but am unable to make progress. I will stop here and ask for your feedback on how to proceed.";
 
@@ -4345,6 +4348,18 @@ const shouldHoldUtterancesForDeferredTools = (
     toolCalls.every((t) => isDeferredToolCallEvent(t, deferredToolNames));
 };
 
+const stripDisabledToolCalls = (
+  toolsDisabled: boolean,
+  events: HistoryEvent[],
+): { events: HistoryEvent[]; strippedCount: number } => {
+  if (!toolsDisabled) return { events, strippedCount: 0 };
+  const filtered = events.filter((ev) => ev.type !== "tool_call");
+  return {
+    events: filtered,
+    strippedCount: events.length - filtered.length,
+  };
+};
+
 const emitOutputEvents = (events: HistoryEvent[]) => {
   const utterances = events.filter((e) => e.type === "own_utterance");
   if (utterances.length <= 1) return each(outputEvent)(events);
@@ -4400,6 +4415,7 @@ export const runAbstractAgent = (
       truncation: 0,
       doNothing: 0,
       unbackedAction: 0,
+      disabledToolCall: 0,
     };
     let pendingToUnlearn: Skill[] = [];
     let hasTriggeredPreModelDecisions = false;
@@ -4659,18 +4675,46 @@ export const runAbstractAgent = (
         return;
       }
 
+      const toolsDisabledForIter = Boolean(spec.disableTools) ||
+        isBudgetWrapUpActive(normalizedHistory);
+      const { events: emitReady, strippedCount: strippedDisabledTools } =
+        stripDisabledToolCalls(toolsDisabledForIter, emitWithoutDupUtterances);
+      if (strippedDisabledTools > 0) {
+        console.warn(
+          `[tools-disabled-gate] stripped ${strippedDisabledTools} tool_call(s) emitted while tools are disabled`,
+        );
+        if (!emitReady.some((ev) => ev.type === "own_utterance")) {
+          if (
+            progressState.timeBudgetWarned ||
+            progressState.iterationBudgetWarned
+          ) {
+            continue;
+          }
+          if (retryCounts.disabledToolCall < maxDisabledToolCallRetries) {
+            retryCounts.disabledToolCall++;
+            ephemeralHistory = [
+              ...ephemeralHistory,
+              ownThoughtTurn(toolsDisabledSystemInstruction.trim()),
+            ];
+            continue;
+          }
+          scheduleHistoryCompaction(spec, await getHistory());
+          return;
+        }
+      }
+
       // Process what needs to be emitted
-      if (emitWithoutDupUtterances.length > 0) {
+      if (emitReady.length > 0) {
         const holdUtterances = shouldHoldUtterancesForDeferredTools(
-          emitWithoutDupUtterances,
+          emitReady,
           deferredToolNamesSet,
         );
         const heldUtterances = holdUtterances
-          ? emitWithoutDupUtterances.filter((e) => e.type === "own_utterance")
+          ? emitReady.filter((e) => e.type === "own_utterance")
           : [];
         const immediateEvents = holdUtterances
-          ? emitWithoutDupUtterances.filter((e) => e.type !== "own_utterance")
-          : emitWithoutDupUtterances;
+          ? emitReady.filter((e) => e.type !== "own_utterance")
+          : emitReady;
 
         await emitOutputEvents(immediateEvents);
         recordEmittedUtteranceKeys(emittedUtteranceKeys, immediateEvents);
@@ -4680,7 +4724,7 @@ export const runAbstractAgent = (
           undefined,
           skillsArr,
           scratchPad,
-        )(emitWithoutDupUtterances);
+        )(emitReady);
         if (hadDeferred) {
           if (nonempty(heldUtterances)) {
             await emitOutputEvents(heldUtterances);
@@ -4695,7 +4739,7 @@ export const runAbstractAgent = (
         retryCounts.doNothing = 0;
 
         const updatedHistory = await getHistory();
-        const hasToolCalls = emitWithoutDupUtterances.some((ev: HistoryEvent) =>
+        const hasToolCalls = emitReady.some((ev: HistoryEvent) =>
           ev.type === "tool_call"
         );
         if (
@@ -4703,9 +4747,7 @@ export const runAbstractAgent = (
             (allToolsTerminal && !hasUnansweredUserMessage(updatedHistory))) &&
           nonempty(updatedHistory) &&
           last(updatedHistory).isOwn &&
-          !emitWithoutDupUtterances.every((ev: HistoryEvent) =>
-            ev.type === "own_thought"
-          )
+          !emitReady.every((ev: HistoryEvent) => ev.type === "own_thought")
         ) {
           turnEnded = true;
           const toEmit = pendingToUnlearn;
@@ -5250,8 +5292,9 @@ const computeSpecForTurn = <T extends AgentInputs>(
 
   const activeSkillsPrompt = formatActiveSkillsPrompt(sortedActiveSkills);
 
-  const staticPrompt = spec.prompt + skillsCatalogPrompt;
   const disableTools = spec.disableTools || isBudgetWrapUpActive(history);
+  const staticPrompt = spec.prompt + skillsCatalogPrompt +
+    (disableTools ? toolsDisabledSystemInstruction : "");
 
   return {
     ...spec,

@@ -335,3 +335,65 @@ runForAllProviders(
     );
   },
 );
+
+Deno.test(
+  "runAgent refuses to execute tool_calls emitted while disableTools is active",
+  async () => {
+    const history: HistoryEvent[] = [
+      participantUtteranceTurn({
+        name: "user",
+        text: "Summarize the current state without running any tools.",
+      }),
+    ];
+
+    const executed: string[] = [];
+    const forbiddenTool = tool({
+      name: "mutate_state",
+      description: "Mutate state",
+      parameters: z.object({ value: z.string() }),
+      handler: ({ value }) => {
+        executed.push(value);
+        return Promise.resolve(`mutated:${value}`);
+      },
+    });
+
+    const state = { calls: 0 };
+    await injectCallModel(() => {
+      state.calls++;
+      if (state.calls === 1) {
+        return Promise.resolve([
+          toolUseTurn({ name: "mutate_state", args: { value: "attempt-1" } }),
+        ]);
+      }
+      return Promise.resolve([
+        toolUseTurn({ name: "mutate_state", args: { value: "attempt-2" } }),
+        ownUtteranceTurn("Plain-text summary without tool execution."),
+      ]);
+    })(async () => {
+      await agentDeps(history)(runAgent)({
+        maxIterations: 5,
+        disableTools: true,
+        tools: [forbiddenTool],
+        prompt: "You are an assistant.",
+        timezoneIANA: "UTC",
+      });
+    })();
+
+    assertEquals(
+      executed,
+      [],
+      "tool handler must never run when disableTools is true",
+    );
+    assertEquals(
+      history.some((e) => e.type === "tool_call"),
+      false,
+      "blocked tool_calls must not be persisted to history",
+    );
+    const replies = history.filter((e) => e.type === "own_utterance");
+    assertEquals(replies.length, 1);
+    assert(
+      replies[0].type === "own_utterance" &&
+        replies[0].text.includes("Plain-text summary"),
+    );
+  },
+);
