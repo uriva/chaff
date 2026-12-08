@@ -2842,6 +2842,7 @@ const mediaAttachmentDedupeKeys = (
 
 const formatOmittedToolMediaNotice = (
   attachments: MediaAttachment[],
+  maxRetained: number,
 ): string =>
   `${omittedToolMediaNoticePrefix} ${
     attachments.map((att) =>
@@ -2849,7 +2850,7 @@ const formatOmittedToolMediaNotice = (
         att.caption ?? (att.kind === "file" ? att.fileUri : att.mimeType)
       } (${att.mimeType})`
     ).join(", ")
-  } — re-read or inspect again if needed]`;
+  } — earlier attachment trimmed from context window to save memory (only the ${maxRetained} most recent tool images remain attached at once; this is normal context management, not a tool error — re-inspect only if you need to view it again)]`;
 
 const toolCallResponseId = (event: HistoryEvent): string | undefined => {
   if (event.type !== "tool_call" || !isRecord(event.modelMetadata)) {
@@ -2925,7 +2926,10 @@ export const pruneOldToolResultMedia = (
     ) {
       return event;
     }
-    const notice = formatOmittedToolMediaNotice(event.attachments ?? []);
+    const notice = formatOmittedToolMediaNotice(
+      event.attachments ?? [],
+      maxRetained,
+    );
     const nextResult = event.result.includes(omittedToolMediaNoticePrefix)
       ? event.result
       : `${event.result}\n${notice}`;

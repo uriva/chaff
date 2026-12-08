@@ -84,6 +84,11 @@ Deno.test("projectHistoryToModelContext caps retained tool_result media attachme
       r.result.includes(omittedToolMediaNoticePrefix),
       `Expected omitted media placeholder in older tool_result, got: ${r.result}`,
     );
+    assert(
+      r.result.includes(`${maxRetainedToolResultMediaEvents}`) &&
+        r.result.toLowerCase().includes("context"),
+      `Expected omitted media placeholder to explain context-window retention cap (${maxRetainedToolResultMediaEvents}), got: ${r.result}`,
+    );
   }
 });
 
