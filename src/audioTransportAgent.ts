@@ -694,10 +694,12 @@ const buildAudioSystemPrompt = (
 ): string => {
   const skillsPrompt = formatAudioSkillsPrompt(spec.skills);
   const basePrompt = sanitizeAudioSystemPrompt(spec.prompt);
-  const conversationTail = spec.conversationContext
-    ? `\n\n${sanitizeAudioSystemPrompt(spec.conversationContext)}`
-    : "";
-  return `${basePrompt}${historyPrompt}${skillsPrompt}${conversationTail}\n\n${invisibleToolUseInstruction}\n\nIn this live audio session, if background noise or an irrelevant sound occurs and you have nothing to say, stay completely silent by replying with an empty string. Once the conversation language is established, stay strictly in that language throughout the call — telephone audio has narrow bandwidth, so never switch to an unrelated foreign language (such as German or Spanish) unless the caller explicitly asks you to switch languages.`;
+  const conversationTail = [spec.conversationContext, spec.turnContext]
+    .filter((s): s is string => Boolean(s?.trim()))
+    .map(sanitizeAudioSystemPrompt)
+    .join("\n\n");
+  const conversationSection = conversationTail ? `\n\n${conversationTail}` : "";
+  return `${basePrompt}${historyPrompt}${skillsPrompt}${conversationSection}\n\n${invisibleToolUseInstruction}\n\nIn this live audio session, if background noise or an irrelevant sound occurs and you have nothing to say, stay completely silent by replying with an empty string. Once the conversation language is established, stay strictly in that language throughout the call — telephone audio has narrow bandwidth, so never switch to an unrelated foreign language (such as German or Spanish) unless the caller explicitly asks you to switch languages.`;
 };
 
 const mergeAudioSkills = (

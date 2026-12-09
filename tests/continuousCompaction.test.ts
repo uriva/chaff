@@ -9,9 +9,9 @@ import type { HistoryEvent } from "../src/agent.ts";
 Deno.test("continuousCompaction - getSpillThreshold behaves as expected over time", () => {
   const now = Date.now();
 
-  // At 0 minutes, threshold should be exactly maxThreshold (15,000)
+  // At 0 minutes, threshold should be exactly maxThreshold (20,000)
   const threshold0 = getSpillThreshold(now);
-  assertEquals(threshold0, 15000);
+  assertEquals(threshold0, 20000);
 
   // At 15 minutes, threshold should be close to 5,000
   const threshold15 = getSpillThreshold(now - 15 * 60 * 1000);

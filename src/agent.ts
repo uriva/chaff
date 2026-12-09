@@ -3790,18 +3790,104 @@ const emitIdleSkillUnlearnEvents = async (
   await each(emitSingleUnlearnSkillEvent)(idleSkills);
 };
 
+export const warmCacheWindowMs = 5 * 60 * 1000;
+export const warmCacheMinTokens = 4_000;
+const coldAutoCleanupTokenThreshold = 10_000;
+const warmAutoCleanupTokenThreshold = 20_000;
+
+const thinkingLevelRank = (level: ThinkingLevel): number =>
+  level === ThinkingLevel.HIGH ? 3 : level === ThinkingLevel.MEDIUM ? 2 : 1;
+
+const lastSubstantiveModelTimestamp = (
+  history: HistoryEvent[],
+): number | undefined => {
+  const lastModelEvent = history.findLast(
+    (e) =>
+      e.type === "own_utterance" ||
+      e.type === "own_edit_message" ||
+      e.type === "do_nothing" ||
+      (e.type === "tool_call" && !isInternalLifecycleToolName(e.name)),
+  );
+  return lastModelEvent?.timestamp;
+};
+
+const isWarmPrefixCache = (history: HistoryEvent[], now: number): boolean => {
+  const lastTs = lastSubstantiveModelTimestamp(history);
+  return lastTs !== undefined && now - lastTs >= 0 &&
+    now - lastTs < warmCacheWindowMs;
+};
+
+// Fast O(n) char/4 estimate on the hot path (avoids synchronous tiktoken init
+// on isolate cold start) while excluding unbilled native model thoughts.
+const estimateBilledHistoryTokensFast = (events: HistoryEvent[]): number =>
+  sum(
+    events.map((e) =>
+      e.type === "own_thought" && "modelMetadata" in e && e.modelMetadata
+        ? 0
+        : Math.ceil(eventToPlainTextLocal(e).length / 4)
+    ),
+  );
+
+const estimateWarmPrefixTokens = (
+  promptText: string,
+  conversationContext: string | undefined,
+  history: HistoryEvent[],
+): number =>
+  Math.ceil(
+    (promptText.length + (conversationContext?.length ?? 0)) / 4,
+  ) +
+  estimateBilledHistoryTokensFast(applyCleanActiveMemoryDirectives(history));
+
+const resolveCacheAwareThinkingLevel = (
+  requested: ThinkingLevel | undefined,
+  history: HistoryEvent[],
+  promptText: string,
+  conversationContext: string | undefined,
+  referenceTime = generateTimestamp(),
+): ThinkingLevel | undefined => {
+  const prior = activeThinkingLevel(history);
+  if (!requested) return prior;
+  if (
+    prior &&
+    thinkingLevelRank(requested) < thinkingLevelRank(prior) &&
+    isWarmPrefixCache(history, referenceTime) &&
+    estimateWarmPrefixTokens(promptText, conversationContext, history) >=
+      warmCacheMinTokens
+  ) {
+    return prior;
+  }
+  return requested;
+};
+
 const emitPendingUnlearnEvents = async (
   toUnlearn: Skill[],
+  referenceTime = generateTimestamp(),
 ): Promise<void> => {
   if (empty(toUnlearn)) return;
   const history = await getHistory();
   if (currentRequestExecutedWorkflowTools(history)) return;
   const currentActive = activeSkillNames(history);
+  const warmCache = isWarmPrefixCache(history, referenceTime);
+  const billedHistoryTokens = warmCache
+    ? estimateBilledHistoryTokensFast(applyCleanActiveMemoryDirectives(history))
+    : 0;
   const freshToUnlearn = toUnlearn.filter(
-    (skill) =>
-      currentActive.has(skill.name.toLowerCase()) &&
-      !skillUsedInCurrentRequest(history, skill) &&
-      !skillUnlearnSkipReason(history, skill.name),
+    (skill) => {
+      if (
+        !currentActive.has(skill.name.toLowerCase()) ||
+        skillUsedInCurrentRequest(history, skill) ||
+        skillUnlearnSkipReason(history, skill.name)
+      ) {
+        return false;
+      }
+      if (warmCache && billedHistoryTokens >= warmCacheMinTokens) {
+        const skillTokens = Math.ceil(
+          formatActiveSkillsPrompt([skill], true).length / 4,
+        );
+        if (skillTokens < billedHistoryTokens * 0.5) return false;
+      }
+      return true;
+    },
   );
   await each(emitSingleUnlearnSkillEvent)(freshToUnlearn);
 };
@@ -3846,10 +3932,21 @@ export const thinkingLevelUpdatedSuccessMessage = (
 
 const emitThinkingLevelEvents = async (
   targetLevel: ThinkingLevel | undefined,
+  spec: AgentSpec,
+  referenceTime = generateTimestamp(),
 ): Promise<void> => {
   if (!targetLevel) return;
   const history = await getHistory();
-  if (activeThinkingLevel(history) === targetLevel) return;
+  const effectiveTarget = resolveCacheAwareThinkingLevel(
+    targetLevel,
+    history,
+    spec.prompt,
+    spec.conversationContext,
+    referenceTime,
+  );
+  if (!effectiveTarget || activeThinkingLevel(history) === effectiveTarget) {
+    return;
+  }
   const lastPriorTimestamp = history
     .filter(isThinkingLevelToolCall)
     .reduce((max, e) => Math.max(max, e.timestamp), 0);
@@ -3862,7 +3959,7 @@ const emitThinkingLevelEvents = async (
     isOwn: true,
     name: setThinkingLevelToolName,
     parameters: {
-      thinkingLevel: targetLevel,
+      thinkingLevel: effectiveTarget,
     },
   });
   await outputEvent({
@@ -3871,7 +3968,7 @@ const emitThinkingLevelEvents = async (
     toolCallId: callId,
     type: "tool_result",
     isOwn: true,
-    result: thinkingLevelUpdatedSuccessMessage(targetLevel),
+    result: thinkingLevelUpdatedSuccessMessage(effectiveTarget),
   });
 };
 
@@ -3887,6 +3984,7 @@ const runPreModelDecisions = async (
   spec: AgentSpec,
   skills: Skill[],
   onPendingUnlearn?: (skills: Skill[]) => Promise<void> | void,
+  referenceTime = generateTimestamp(),
 ): Promise<void> => {
   const shouldDecide = !isMockModelInjected() || isDecisionModelInjected();
   if (!shouldDecide) return;
@@ -3912,10 +4010,14 @@ const runPreModelDecisions = async (
   }
 
   const history = await getHistory();
+  const cleanedHistory = applyCleanActiveMemoryDirectives(history);
+  const billedHistoryTokens = estimateBilledHistoryTokensFast(cleanedHistory);
+  const cleanupThreshold = isWarmPrefixCache(history, referenceTime)
+    ? warmAutoCleanupTokenThreshold
+    : coldAutoCleanupTokenThreshold;
   const canCleanup = shouldCleanup &&
-    history.length >= 12 &&
-    sum(history.map((e) => Math.ceil(eventToPlainTextLocal(e).length / 4))) >=
-      5000;
+    cleanedHistory.length >= 12 &&
+    billedHistoryTokens >= cleanupThreshold;
 
   if (
     !shouldAdjustThinking &&
@@ -3954,7 +4056,7 @@ const runPreModelDecisions = async (
       `[decision-model] background thinkingLevel=${thinkingLevelDecision}`,
     );
   }
-  await emitThinkingLevelEvents(thinkingLevelDecision);
+  await emitThinkingLevelEvents(thinkingLevelDecision, spec, referenceTime);
   await emitLearnSkillEvents(skillsAdjustment.toLearn);
   await onPendingUnlearn?.(skillsAdjustment.toUnlearn);
   await emitCleanupEvents(cleanupDecisions);
@@ -3993,6 +4095,10 @@ export type AgentInputs = {
   staticPrompt?: string;
   activeSkillsPrompt?: string;
   conversationContext?: string;
+  // Ephemeral per-turn context injected at the end of the turn's starting
+  // history (not prepended at contents[0] and never persisted), so volatile
+  // turn-specific notices never invalidate the conversation prefix cache.
+  turnContext?: string;
   thinkingLevel?: ThinkingLevel;
   disableTools?: boolean;
 };
@@ -4377,6 +4483,24 @@ const emitOutputEvents = (events: HistoryEvent[]) => {
   ]).then(() => {});
 };
 
+const ephemeralTurnContextId = "ephemeral-turn-context";
+
+const insertTurnContextEvent = (
+  history: HistoryEvent[],
+  turnContextEvent: HistoryEvent | undefined,
+  anchorId: string | undefined,
+): HistoryEvent[] => {
+  if (!turnContextEvent) return history;
+  if (!anchorId) return [turnContextEvent, ...history];
+  const anchorIdx = history.findLastIndex((e) => e.id === anchorId);
+  if (anchorIdx === -1) return [...history, turnContextEvent];
+  return [
+    ...history.slice(0, anchorIdx + 1),
+    turnContextEvent,
+    ...history.slice(anchorIdx + 1),
+  ];
+};
+
 export const runAbstractAgent = (
   spec: AgentSpec,
   callModel: (history: HistoryEvent[]) => Promise<HistoryEvent[]>,
@@ -4427,9 +4551,21 @@ export const runAbstractAgent = (
     let pendingToUnlearn: Skill[] = [];
     let hasTriggeredPreModelDecisions = false;
     let turnEnded = false;
+    const initialHistory = await getHistory();
+    const activeTurnClockAt = generateTimestamp();
     const startedFromDeferredWakeup = isDeferredToolWakeupHistory(
-      await getHistory(),
+      initialHistory,
     );
+    const trimmedTurnContext = spec.turnContext?.trim();
+    const lastInitialEvent = initialHistory[initialHistory.length - 1];
+    const turnContextAnchorId = lastInitialEvent?.id;
+    const turnContextEvent: HistoryEvent | undefined = trimmedTurnContext
+      ? {
+        ...ownThoughtTurn(trimmedTurnContext),
+        id: ephemeralTurnContextId,
+        timestamp: lastInitialEvent?.timestamp ?? activeTurnClockAt,
+      }
+      : undefined;
     const emittedUtteranceKeys = new Set<string>();
     const deferredToolNamesSet = spec.deferredToolNames
       ? new Set(spec.deferredToolNames)
@@ -4447,9 +4583,10 @@ export const runAbstractAgent = (
           if (!turnEnded) {
             pendingToUnlearn = unlearnList;
           } else {
-            await emitPendingUnlearnEvents(unlearnList);
+            await emitPendingUnlearnEvents(unlearnList, activeTurnClockAt);
           }
         },
+        activeTurnClockAt,
       )
         .catch((err) =>
           console.warn("[pre-model-decisions] background decision failed:", err)
@@ -4471,11 +4608,16 @@ export const runAbstractAgent = (
       }
       const history = await getHistory();
       spec.onModelInputHistory?.([...history]);
+      const historyWithTurnContext = insertTurnContextEvent(
+        history,
+        turnContextEvent,
+        turnContextAnchorId,
+      );
       let normalizedHistory = await projectModelContext(
         spec,
-        [...history, ...ephemeralHistory],
+        [...historyWithTurnContext, ...ephemeralHistory],
         scratchPad,
-        progressState.turnStartedAt,
+        activeTurnClockAt,
       );
 
       const progress = await maybeRunProgressCheck(
@@ -4502,9 +4644,9 @@ export const runAbstractAgent = (
         ephemeralHistory = [...ephemeralHistory, progress.injectedThought];
         normalizedHistory = await projectModelContext(
           spec,
-          [...history, ...ephemeralHistory],
+          [...historyWithTurnContext, ...ephemeralHistory],
           scratchPad,
-          progressState.turnStartedAt,
+          activeTurnClockAt,
         );
       }
 
@@ -4678,7 +4820,7 @@ export const runAbstractAgent = (
         turnEnded = true;
         const toEmit = pendingToUnlearn;
         pendingToUnlearn = [];
-        await emitPendingUnlearnEvents(toEmit);
+        await emitPendingUnlearnEvents(toEmit, activeTurnClockAt);
         if (!startedFromDeferredWakeup) {
           await emitIdleSkillUnlearnEvents(skillsArr);
         }
@@ -4763,7 +4905,7 @@ export const runAbstractAgent = (
           turnEnded = true;
           const toEmit = pendingToUnlearn;
           pendingToUnlearn = [];
-          await emitPendingUnlearnEvents(toEmit);
+          await emitPendingUnlearnEvents(toEmit, activeTurnClockAt);
           if (!startedFromDeferredWakeup) {
             await emitIdleSkillUnlearnEvents(skillsArr);
           }
@@ -5038,11 +5180,12 @@ const estimateSkillTokenUpperBound = (
   tools.reduce((total, tool) => total + estimateToolTokenUpperBound(tool), 0);
 
 export const estimateAgentInputTokensUpperBound = (
-  { prompt, conversationContext, tools, skills = [] }: AgentSpec,
+  { prompt, conversationContext, turnContext, tools, skills = [] }: AgentSpec,
   history: HistoryEvent[],
 ): number =>
   prompt.length +
   (conversationContext?.length ?? 0) +
+  (turnContext?.length ?? 0) +
   estimateHistoryTokensUpperBound(history) +
   tools.reduce((total, tool) => total + estimateToolTokenUpperBound(tool), 0) +
   skills.reduce(
@@ -5051,12 +5194,13 @@ export const estimateAgentInputTokensUpperBound = (
   );
 
 export const estimateAgentInputTokens = async (
-  { prompt, conversationContext, tools, skills = [] }: AgentSpec,
+  { prompt, conversationContext, turnContext, tools, skills = [] }: AgentSpec,
   history: HistoryEvent[],
 ): Promise<number> => {
-  const promptTokensPromise = accessTextTokenCounter(
-    conversationContext ? `${prompt}\n\n${conversationContext}` : prompt,
-  );
+  const fullPrompt = [prompt, conversationContext, turnContext]
+    .filter(Boolean)
+    .join("\n\n");
+  const promptTokensPromise = accessTextTokenCounter(fullPrompt);
   const historyTokensPromise = accessTokenCounter(history);
 
   const [promptTokens, historyTokens] = await Promise.all([
@@ -5353,7 +5497,12 @@ const computeSpecForTurn = <T extends AgentInputs>(
       ? { activeSkillsPrompt: activeSkillsPrompt.trim() }
       : {}),
     prompt: staticPrompt + activeSkillsPrompt,
-    thinkingLevel: spec.thinkingLevel ?? activeThinkingLevel(history),
+    thinkingLevel: resolveCacheAwareThinkingLevel(
+      spec.thinkingLevel,
+      history,
+      staticPrompt + activeSkillsPrompt,
+      spec.conversationContext,
+    ),
     ...(disableTools ? { disableTools: true } : {}),
   };
 };

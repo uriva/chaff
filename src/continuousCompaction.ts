@@ -2,6 +2,7 @@ import {
   generateTimestamp,
   type HistoryEvent,
   learnSkillToolName,
+  maxToolOutputChars,
   readScratchFileToolName,
   runCommandToolName,
   unlearnSkillToolName,
@@ -13,24 +14,26 @@ import {
 } from "./utils.ts";
 
 const minThreshold = 1500;
-const maxThreshold = 15000;
-const decayConstant = 0.09; // Threshold reaches ~5,000 characters at 15 minutes
+const midThreshold = 5000;
+const warmWindowMinutes = 10;
+const midWindowMinutes = 30;
 
 export const getSpillThreshold = (
   timestamp: number,
   turnDistance = 0,
+  referenceTime: number = generateTimestamp(),
 ): number => {
   if (turnDistance >= 3) {
     return minThreshold;
   }
-  const ageMs = generateTimestamp() - timestamp;
-  const ageMins = ageMs / (60 * 1000);
-  if (ageMins < 5) {
-    return maxThreshold;
+  const ageMins = (referenceTime - timestamp) / (60 * 1000);
+  if (ageMins < warmWindowMinutes) {
+    return maxToolOutputChars;
   }
-
-  const decayFactor = Math.exp(-decayConstant * ageMins);
-  return Math.round(minThreshold + (maxThreshold - minThreshold) * decayFactor);
+  if (ageMins < midWindowMinutes) {
+    return midThreshold;
+  }
+  return minThreshold;
 };
 
 const isCompactedToolResult = (text: string | undefined): boolean =>
@@ -151,16 +154,26 @@ const isUnreadFreshToolResult = (
 const isCompletedTurnEvent = (e: HistoryEvent): boolean =>
   e.type === "own_utterance" || e.type === "own_edit_message";
 
+// Consecutive assistant bubbles (and any interleaved thoughts) belong to one
+// completed assistant turn, not N separate turns.
 const countCompletedTurnsAfterResult = (
   events: HistoryEvent[],
   toolResult: HistoryEvent & { type: "tool_result" },
 ): number => {
   const idx = events.findIndex((e) => e.id === toolResult.id);
-  return idx === -1 ? 0 : events
+  if (idx === -1) return 0;
+  return events
     .slice(idx + 1)
-    .filter(
-      (e) => e.timestamp >= toolResult.timestamp && isCompletedTurnEvent(e),
-    ).length;
+    .filter((e) =>
+      e.timestamp >= toolResult.timestamp && e.type !== "own_thought"
+    )
+    .reduce(
+      (acc, e) =>
+        isCompletedTurnEvent(e)
+          ? { turns: acc.inReply ? acc.turns : acc.turns + 1, inReply: true }
+          : { turns: acc.turns, inReply: false },
+      { turns: 0, inReply: false },
+    ).turns;
 };
 
 const isNonLifecycleToolPair = (pair: HistoryEvent[]): boolean => {
@@ -246,16 +259,24 @@ const compactParameterRecord = (
     ]),
   );
 
+// Active-turn tool results stay untouched for the whole turn so multi-step
+// turns never bust their own prefix cache or lose working output. Oversized
+// tool_call arguments (> maxToolOutputChars, e.g. giant file writes) still
+// compact once completed; prior-turn events evaluate against the frozen
+// turn-start clock so wall-clock ticks never trigger mid-turn cache busts.
 const thresholdForEvent = (
   timestamp: number,
   turnDistance: number,
   activeTurnStartedAt?: number,
+  activeTurnLimit = Number.POSITIVE_INFINITY,
 ): number =>
-  activeTurnStartedAt !== undefined &&
-    timestamp >= activeTurnStartedAt &&
-    turnDistance < 3
-    ? maxThreshold
-    : getSpillThreshold(timestamp, turnDistance);
+  activeTurnStartedAt !== undefined && timestamp >= activeTurnStartedAt
+    ? activeTurnLimit
+    : getSpillThreshold(
+      timestamp,
+      turnDistance,
+      activeTurnStartedAt ?? generateTimestamp(),
+    );
 
 export const compactToolResultsInMemory = async (
   events: HistoryEvent[],
@@ -326,6 +347,7 @@ export const compactToolResultsInMemory = async (
           toolCall.timestamp,
           completedTurnsAfter,
           activeTurnStartedAt,
+          maxToolOutputChars,
         );
         if (
           serializedArgs.length > argsThreshold &&
