@@ -5,9 +5,10 @@ real-time voice.**
 
 Most agent frameworks assume a single developer in a local terminal and charge a
 heavy _harness tax_ in startup tokens, output verbosity, and config boilerplate.
-`chaff` is built for agents that behave like humans digitally, living inside
-WhatsApp, Telegram, group threads, and live voice calls, with zero config knobs
-to babysit.
+`chaff` is the text and voice agent harness powering
+[prompt2bot](https://prompt2bot.com). It is built for agents that behave like
+humans digitally, living inside WhatsApp, Telegram, group threads, and live
+voice calls, with zero config knobs to babysit.
 
 Website: **[chaff.uriv.me](https://chaff.uriv.me)**
 
@@ -22,12 +23,16 @@ Website: **[chaff.uriv.me](https://chaff.uriv.me)**
   execution time budgets.
 - **One harness for IM and real-time voice:** The exact same `AgentSpec`, tools,
   skills, and history run across text/IM (Gemini, Anthropic, Kimi with automatic
-  safety-block fallback) and full-duplex live audio
-  (`transport: { kind: "audio" }`) with barge-in handling.
-- **Economical & dynamic without knobs:** Dynamic skill loading and unlearning,
-  per-turn thinking-level routing, three-tier compaction (in-memory tool-result
-  folding, scratchpad spills, settled-session rollups), deterministic cache
-  prefixes, and zero-cost-on-happy-path reliability guards.
+  timeout cooldowns and safety-block fallback) and full-duplex `gemini-4-live`
+  voice and telephony (`transport: { kind: "audio" }`) with barge-in, 8kHz/16kHz
+  PCM passthrough, mid-call `deferredSkills` hot-loading, and in-flight tool
+  draining before hangup.
+- **Economical & dynamic without knobs:** Adaptive directory skill catalogs
+  (large skill libraries collapse inactive skills to a one-line directory until
+  activated), idle skill auto-unlearning, per-turn thinking-level routing,
+  three-tier compaction (in-memory tool-result folding, scratchpad spills,
+  settled-session rollups), deterministic cache prefixes, and
+  zero-cost-on-happy-path reliability guards.
 
 ## Terminal-Bench 4.1 spot-check (`gemini-4-hydrogen`, `k=1`)
 

@@ -570,6 +570,7 @@ html.dark .theme-toggle .icon-sun {
   line-height: 1.55;
 }
 
+.sub a,
 .section-note a {
   color: #0a0a0a;
   text-decoration: underline;
@@ -877,6 +878,7 @@ html.dark .more-list {
 }
 
 html.dark .more-item h3,
+html.dark .sub a,
 html.dark .section-note a,
 html.dark .link-row a:hover {
   color: #f5f5f5;

@@ -63,7 +63,8 @@
           <h1>Agents that behave like humans in IM and voice.</h1>
           <p class="sub">
             A multi-party, time-aware TypeScript harness. Economical and dynamic out of the box, with no knobs to
-            configure.
+            configure. Powers text and voice agents in production at
+            <a href="https://prompt2bot.com" target="_blank" rel="noopener noreferrer">prompt2bot</a>.
           </p>
           <div class="actions">
             <button type="button" id="copy-install" class="pill-primary" aria-label="Copy npm install @uriv/chaff">
@@ -116,7 +117,8 @@
               <h2>IM and real-time voice on one loop</h2>
               <p>
                 The same <code class="inline-code">AgentSpec</code>, tools, and event history drive Gemini, Claude, and
-                Kimi over messaging, or full-duplex Gemini Live audio with barge-in handling.
+                Kimi over messaging, or full-duplex Gemini Live voice and telephony with barge-in and mid-call skill
+                loading.
               </p>
             </div>
             <div class="list-item">
@@ -131,15 +133,25 @@
           <details class="more-features">
             <summary class="more-summary">
               <span>More under the hood</span>
-              <span class="more-meta">skills, scratchpad, compaction, guards</span>
+              <span class="more-meta">skills, voice, scratchpad, compaction, guards</span>
             </summary>
             <div class="more-list">
               <div class="more-item">
                 <h3>Skills power on and off automatically</h3>
                 <p>
-                  Inactive skills stay out of tool declarations so unused schemas do not inflate every turn. A
-                  lightweight decision router turns on only the skills relevant to the current turn, and idle skills
-                  auto-unlearn once the conversation moves on.
+                  Inactive skills stay out of tool declarations, and large skill libraries collapse to a compact
+                  one-line directory in the system prompt so unused schemas and docs do not inflate every turn or bust
+                  prefix caching. A lightweight decision router turns on only the skills relevant to the current turn,
+                  and idle skills auto-unlearn once the conversation moves on.
+                </p>
+              </div>
+              <div class="more-item">
+                <h3>Live voice and telephony</h3>
+                <p>
+                  Runs on <code class="inline-code">gemini-4-live</code> with telephony-safe VAD defaults and native
+                  8kHz PCM passthrough alongside 16kHz audio. Extra skills hot-load mid-call via
+                  <code class="inline-code">deferredSkills</code> without reconnecting, and in-flight tool calls drain
+                  cleanly before hangup.
                 </p>
               </div>
               <div class="more-item">
@@ -181,8 +193,8 @@
                 <h3>Provider fallback and Gemini thought signatures</h3>
                 <p>
                   Preserves Gemini <code class="inline-code">thoughtSignature</code> pairing across turns to prevent
-                  thinking-model limit-cycle loops, falls back cleanly to Kimi on false-positive safety blocks, and
-                  recovers gracefully from oversized or corrupted media.
+                  thinking-model limit-cycle loops, cools down timed-out models onto fallbacks automatically, routes
+                  around false-positive safety blocks via Kimi, and recovers cleanly from oversized or corrupted media.
                 </p>
               </div>
               <div class="more-item">
@@ -320,6 +332,7 @@
       <footer class="wrap footer">
         <span>Node 20+ · Bun · Deno · Cloudflare Workers · MIT</span>
         <span class="footer-links">
+          <a href="https://prompt2bot.com" target="_blank" rel="noopener noreferrer">prompt2bot</a>
           <a href="https://github.com/uriva/chaff" target="_blank" rel="noopener noreferrer">GitHub</a>
           <a href="https://www.npmjs.com/package/@uriv/chaff" target="_blank" rel="noopener noreferrer">npm</a>
           <a href="https://github.com/uriva/chaff/tree/main/site" target="_blank" rel="noopener noreferrer">Source</a>
