@@ -529,3 +529,120 @@ Deno.test(
     );
   },
 );
+
+const makeGenericSkill = (index: number): Skill => ({
+  name: `domain_skill_${index}`,
+  description: `Handle workflow operations for service domain ${index}.`,
+  instructions: `DOMAIN_INSTRUCTIONS_${index}`,
+  tools: Array.from({ length: 6 }, (_, toolIdx) =>
+    tool({
+      name: `action_${toolIdx}`,
+      description:
+        `Perform operation ${toolIdx} in domain ${index} with explicit options and return structured output.`,
+      parameters: z.object({
+        targetId: z.string().describe(`Target resource ID for domain ${index}`),
+        dryRun: z.boolean().optional(),
+      }),
+      handler: () => Promise.resolve("ok"),
+    })),
+});
+
+Deno.test(
+  "runAgent switches large skill sets to a compact directory catalog while preserving full active skill tool signatures and static prefix stability",
+  async () => {
+    const manySkills = Array.from(
+      { length: 12 },
+      (_, i) => makeGenericSkill(i),
+    );
+
+    const inactiveHistory: HistoryEvent[] = [
+      participantUtteranceTurn({ name: "user", text: "Hello!" }),
+    ];
+    const inactivePrompts: string[] = [];
+    await pipe(
+      injectCallModel(() => Promise.resolve([ownUtteranceTurn("Hi!")])),
+      injectCallModelWrapper(({ systemPrompt, inner }) => {
+        inactivePrompts.push(systemPrompt);
+        return inner;
+      }),
+      agentDeps(inactiveHistory),
+    )(() =>
+      runAgent({
+        maxIterations: 4,
+        tools: [],
+        skills: manySkills,
+        prompt: "You are an assistant.",
+        timezoneIANA: "UTC",
+      })
+    )();
+
+    const inactivePrompt = inactivePrompts[0] ?? "";
+    assert(
+      inactivePrompt.includes(
+        "- domain_skill_0: Handle workflow operations for service domain 0.",
+      ),
+      "Large skill directory must retain skill names and concise descriptions",
+    );
+    assertEquals(
+      inactivePrompt.includes("domain_skill_0/action_0(params:"),
+      false,
+      "Large inactive skill catalog must omit per-tool parameter signatures to stay compact",
+    );
+    assert(
+      inactivePrompt.length < 3_000,
+      `Expected large skill directory prompt to stay compact (<3000 chars), got ${inactivePrompt.length}`,
+    );
+
+    const activeHistory: HistoryEvent[] = [
+      participantUtteranceTurn({ name: "user", text: "Run domain 0." }),
+      {
+        ...toolUseTurn({
+          name: learnSkillToolName,
+          args: { skillName: "domain_skill_0" },
+        }),
+        id: "learn-domain-0",
+      },
+      toolResultTurn({
+        toolCallId: "learn-domain-0",
+        result: "Skill learned.",
+      }),
+    ];
+    const activePrompts: string[] = [];
+    await pipe(
+      injectCallModel(() => Promise.resolve([ownUtteranceTurn("Done.")])),
+      injectCallModelWrapper(({ systemPrompt, inner }) => {
+        activePrompts.push(systemPrompt);
+        return inner;
+      }),
+      agentDeps(activeHistory),
+    )(() =>
+      runAgent({
+        maxIterations: 4,
+        tools: [],
+        skills: manySkills,
+        prompt: "You are an assistant.",
+        timezoneIANA: "UTC",
+      })
+    )();
+
+    const activePrompt = activePrompts[0] ?? "";
+    assert(
+      activePrompt.startsWith(inactivePrompt),
+      "Static prompt prefix must remain byte-identical when a skill becomes active",
+    );
+    assert(
+      activePrompt.includes("DOMAIN_INSTRUCTIONS_0"),
+      "Active skill section must include skill instructions",
+    );
+    assert(
+      activePrompt.includes(
+        "domain_skill_0/action_0(params: { targetId: string, dryRun?: boolean })",
+      ),
+      "Active skill section must include full qualified tool signature when directory catalog is used",
+    );
+    assert(
+      activePrompt.includes("Target resource ID for domain 0"),
+      "Active skill section must include parameter descriptions",
+    );
+  },
+);

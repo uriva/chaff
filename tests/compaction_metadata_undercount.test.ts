@@ -129,3 +129,56 @@ Deno.test(
     );
   },
 );
+
+Deno.test(
+  "estimateTokensLocal excludes unbilled native own_thought text while counting metadata and system own_thought text",
+  () => {
+    const longReasoning = "Detailed chain-of-thought reasoning step. ".repeat(
+      200,
+    );
+    const nativeThought: HistoryEvent = {
+      id: "native-thought-1",
+      type: "own_thought",
+      isOwn: true,
+      timestamp: 1,
+      text: longReasoning,
+      modelMetadata: {
+        type: "gemini",
+        responseId: "resp-native-1",
+      },
+    };
+    const nativeThoughtWithSig: HistoryEvent = {
+      ...nativeThought,
+      id: "native-thought-2",
+      modelMetadata: {
+        type: "gemini",
+        responseId: "resp-native-2",
+        thoughtSignature: makeSignature(1),
+      },
+    };
+    const systemThought: HistoryEvent = {
+      id: "system-thought-1",
+      type: "own_thought",
+      isOwn: true,
+      timestamp: 2,
+      text: longReasoning,
+    };
+
+    const nativeTokens = estimateTokensLocal(nativeThought);
+    const nativeWithSigTokens = estimateTokensLocal(nativeThoughtWithSig);
+    const systemTokens = estimateTokensLocal(systemThought);
+
+    assert(
+      nativeTokens === 0,
+      `expected native own_thought without signature to estimate 0 tokens, got ${nativeTokens}`,
+    );
+    assert(
+      nativeWithSigTokens > 100 && nativeWithSigTokens < systemTokens,
+      `expected native own_thought with signature (${nativeWithSigTokens}) to count signature metadata without counting unbilled thought text (${systemTokens})`,
+    );
+    assert(
+      systemTokens > 1_000,
+      `expected non-native system own_thought to count full text tokens, got ${systemTokens}`,
+    );
+  },
+);

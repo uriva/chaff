@@ -6,6 +6,7 @@ import {
   doNothingToolName,
   type HistoryEvent,
   injectCallModel,
+  noResponseTag,
   ownUtteranceTurn,
   participantUtteranceTurn,
 } from "../src/agent.ts";
@@ -561,6 +562,106 @@ Deno.test(
     );
     assertEquals(
       history.filter((e) => e.type === "do_nothing").length,
+      1,
+    );
+  },
+);
+
+Deno.test(
+  "runAgent - respects explicit [no response] tag on a user message without unanswered-user-gate retries",
+  async () => {
+    const history: HistoryEvent[] = [
+      participantUtteranceTurn({
+        name: "alice",
+        text: "Thanks, sounds good.",
+      }),
+    ];
+
+    const calls = { count: 0 };
+    const fakeCallModel = (): Promise<HistoryEvent[]> => {
+      calls.count++;
+      return Promise.resolve([ownUtteranceTurn(noResponseTag)]);
+    };
+
+    await injectCallModel(fakeCallModel)(async () => {
+      await agentDeps(history)(runAgent)({
+        maxIterations: 10,
+        tools: [someTool],
+        prompt:
+          `You are in a group chat. Output ${noResponseTag} when no reply is needed.`,
+        timezoneIANA: "UTC",
+      });
+    })();
+
+    assertEquals(
+      calls.count,
+      1,
+      "Expected explicit [no response] on a user message to exit on turn 1 without retrying",
+    );
+    assertEquals(
+      history.filter((e) => e.type === "do_nothing").length,
+      1,
+    );
+  },
+);
+
+Deno.test(
+  "runAgent - still nudges explicit [no response] when a deferred tool is pending and the user is waiting",
+  async () => {
+    const now = Date.now();
+    const history: HistoryEvent[] = [
+      {
+        ...participantUtteranceTurn({
+          name: "user",
+          text: "Start the background export.",
+        }),
+        timestamp: now - 3_000,
+      },
+      {
+        type: "tool_call",
+        id: "call-deferred-1",
+        name: "test_tool",
+        parameters: {},
+        description: "Starting export",
+        isOwn: true,
+        timestamp: now - 2_000,
+      },
+      {
+        ...participantUtteranceTurn({
+          name: "user",
+          text: "Also, what time zone are you using?",
+        }),
+        timestamp: now - 1_000,
+      },
+    ];
+
+    const calls = { count: 0 };
+    const fakeCallModel = (): Promise<HistoryEvent[]> => {
+      calls.count++;
+      return Promise.resolve(
+        calls.count === 1
+          ? [ownUtteranceTurn(noResponseTag)]
+          : [ownUtteranceTurn("I am using UTC while your export runs.")],
+      );
+    };
+
+    await injectCallModel(fakeCallModel)(async () => {
+      await agentDeps(history)(runAgent)({
+        maxIterations: 10,
+        tools: [someTool],
+        deferredToolNames: ["test_tool"],
+        prompt: "You run background exports.",
+        timezoneIANA: "UTC",
+      });
+    })();
+
+    assertEquals(
+      calls.count,
+      2,
+      "Expected pending deferred user-waiting turn to still nudge past [no response]",
+    );
+    assertEquals(
+      history.filter((e) => e.type === "own_utterance").length,
       1,
     );
   },

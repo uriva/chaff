@@ -721,12 +721,19 @@ export const deduplicateSkills = (skills: Skill[]): Skill[] => {
 // optionality — no descriptions) and concise 1-line tool summaries so a direct
 // first-touch run_command call is schema-valid without dumping full tool essays
 // into every prompt; full descriptions load when the skill is activated.
+export const maxDetailedInactiveCatalogChars = 4_000;
+
 const formatInactiveSkillsPrompt = formatSkillsPromptWith(
   (skillName, t) =>
     `    - ${qualifiedToolName(skillName, t.name)}(params: ${
       zodToCompactTypingString(t.parameters)
     }): ${compactCatalogDescription(t.description)}`,
 );
+
+const formatDirectorySkillsPrompt = (skills: Skill[]): string =>
+  skills.map((skill) =>
+    `- ${skill.name}: ${compactCatalogDescription(skill.description)}`
+  ).join("\n");
 
 type SharedFields = { id: MessageId; timestamp: number; isOwn: boolean };
 
@@ -4566,9 +4573,13 @@ export const runAbstractAgent = (
         emit,
       );
 
-      const needsUserReply = hasUnacknowledgedUserMessage(normalizedHistory);
+      const explicitNoResponse = isExplicitNoResponseOutput(modelResponse);
+      const allowExplicitSilence = explicitNoResponse &&
+        !historyHasPendingDeferredUserWaitingNudge(normalizedHistory);
+      const needsUserReply = !allowExplicitSilence &&
+        hasUnacknowledgedUserMessage(normalizedHistory);
       const needsToolFollowup = !needsUserReply &&
-        !isExplicitNoResponseOutput(modelResponse) &&
+        !explicitNoResponse &&
         hasUnaddressedToolResult(history, normalizedHistory);
       if (
         emitWithDescriptions.some((e) => e.type === "do_nothing") &&
@@ -4939,10 +4950,16 @@ const metadataTextForTokenEstimate = (modelMetadata: unknown): string =>
 
 const eventTokenCache = new WeakMap<HistoryEvent, number>();
 
+const isNativeModelThought = (e: HistoryEvent): boolean =>
+  e.type === "own_thought" && Boolean(e.modelMetadata);
+
 export const estimateTokensLocal = (e: HistoryEvent): number => {
   const cached = eventTokenCache.get(e);
   if (cached !== undefined) return cached;
-  const count = countTokensLocal(eventToPlainTextLocal(e)) +
+  const plainText = isNativeModelThought(e)
+    ? attachmentsSummaryText(e)
+    : eventToPlainTextLocal(e);
+  const count = countTokensLocal(plainText) +
     countTokensLocal(
       metadataTextForTokenEstimate(
         "modelMetadata" in e ? e.modelMetadata : undefined,
@@ -5221,28 +5238,51 @@ const isDescriptionCompacted = (description: string): boolean => {
   return compactCatalogDescription(description) !== normalized;
 };
 
-const formatActiveSkillToolNotes = (skill: Skill): string => {
-  const lines = skill.tools.flatMap((t) => {
-    const fullDesc = isDescriptionCompacted(t.description)
-      ? t.description.trim()
-      : "";
-    const notes = zodParamDescriptions(t.parameters);
-    const paramPart = nonempty(notes) ? notes.join("; ") : "";
-    const combined = [fullDesc, paramPart].filter(Boolean).join(" — ");
-    return combined
-      ? [`- ${stripSkillPrefix(skill.name, t.name)}: ${combined}`]
-      : [];
-  });
+const formatActiveSkillToolLine = (
+  skillName: string,
+  includeSignatures: boolean,
+) =>
+(t: Skill["tools"][number]): string[] => {
+  const notes = zodParamDescriptions(t.parameters);
+  const paramPart = nonempty(notes) ? notes.join("; ") : "";
+  if (includeSignatures) {
+    const desc = t.description.trim();
+    const details = [desc, paramPart].filter(Boolean).join(" — ");
+    return [
+      `- ${qualifiedToolName(skillName, t.name)}(params: ${
+        zodToCompactTypingString(t.parameters)
+      })${details ? `: ${details}` : ""}`,
+    ];
+  }
+  const fullDesc = isDescriptionCompacted(t.description)
+    ? t.description.trim()
+    : "";
+  const combined = [fullDesc, paramPart].filter(Boolean).join(" — ");
+  return combined
+    ? [`- ${stripSkillPrefix(skillName, t.name)}: ${combined}`]
+    : [];
+};
+
+const formatActiveSkillToolNotes = (
+  skill: Skill,
+  includeSignatures: boolean,
+): string => {
+  const lines = skill.tools.flatMap(
+    formatActiveSkillToolLine(skill.name, includeSignatures),
+  );
   return nonempty(lines) ? `\n${lines.join("\n")}` : "";
 };
 
-const formatActiveSkillsPrompt = (skills: Skill[]): string =>
+const formatActiveSkillsPrompt = (
+  skills: Skill[],
+  includeSignatures: boolean,
+): string =>
   empty(skills)
     ? ""
     : `\n\n${
       skills.map((skill) =>
         `### Active Skill: ${skill.name}\n${skill.instructions}${
-          formatActiveSkillToolNotes(skill)
+          formatActiveSkillToolNotes(skill, includeSignatures)
         }${formatActiveSkillRefs(skill)}`
       ).join("\n\n")
     }`;
@@ -5284,13 +5324,21 @@ const computeSpecForTurn = <T extends AgentInputs>(
     a.name.localeCompare(b.name)
   );
 
-  const skillsCatalogPrompt = nonempty(sortedAllSkills)
-    ? `\n\nAvailable skills (execute directly with run_command, or load with learn_skill):\n${
-      formatInactiveSkillsPrompt(sortedAllSkills)
+  const detailedCatalog = formatInactiveSkillsPrompt(sortedAllSkills);
+  const useDirectoryCatalog =
+    detailedCatalog.length > maxDetailedInactiveCatalogChars;
+  const skillsCatalogPrompt = empty(sortedAllSkills)
+    ? ""
+    : useDirectoryCatalog
+    ? `\n\nAvailable skills (load with ${learnSkillToolName} before calling their tools with ${runCommandToolName}):\n${
+      formatDirectorySkillsPrompt(sortedAllSkills)
     }`
-    : "";
+    : `\n\nAvailable skills (execute directly with ${runCommandToolName}, or load with ${learnSkillToolName}):\n${detailedCatalog}`;
 
-  const activeSkillsPrompt = formatActiveSkillsPrompt(sortedActiveSkills);
+  const activeSkillsPrompt = formatActiveSkillsPrompt(
+    sortedActiveSkills,
+    useDirectoryCatalog,
+  );
 
   const disableTools = spec.disableTools || isBudgetWrapUpActive(history);
   const staticPrompt = spec.prompt + skillsCatalogPrompt +
