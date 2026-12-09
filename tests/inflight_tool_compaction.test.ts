@@ -12,8 +12,9 @@ import {
 } from "../src/agent.ts";
 
 Deno.test(
-  "runAgent - in-flight multi-turn tool loop compacts older tool results to Memory TLDR before subsequent model calls",
+  "runAgent - active-turn tool results stay intact for prefix-cache stability, then compact to Memory TLDR on later turns",
   async () => {
+    const baseTime = Date.now() - 20 * 60 * 1000;
     const history: HistoryEvent[] = [
       {
         id: "p-1",
@@ -21,7 +22,7 @@ Deno.test(
         isOwn: false,
         name: "user",
         text: "Please inspect these 4 modules and generate a summary report.",
-        timestamp: Date.now() - 10000,
+        timestamp: baseTime,
       },
     ];
 
@@ -40,7 +41,7 @@ Deno.test(
     const largeFileContent = (moduleName: string) =>
       `=== MODULE ${moduleName} SOURCE CODE ===\n` +
       `function process${moduleName}() {\n  // implementation details\n}\n`
-        .repeat(300); // ~16,000 chars (exceeds 15k spill threshold)
+        .repeat(300); // ~16,000 chars
 
     const inspectTool: Tool<z.ZodObject<{ module: z.ZodString }>> = {
       name: "inspect_module",
@@ -91,40 +92,69 @@ Deno.test(
       });
     })();
 
-    // In projected context received by the model on the last turn,
-    // the oldest tool result (from turn 1) must have been compacted to Memory TLDR
-    const lastReceived =
+    // Within the active turn, all 4 tool results stay intact (no mid-turn cache bust)
+    const lastActiveReceived =
       modelReceivedHistories[modelReceivedHistories.length - 1];
-    const projectedToolResults = lastReceived.filter((e) =>
+    const activeToolResults = lastActiveReceived.filter((e) =>
       e.type === "tool_result"
     ) as Extract<
       HistoryEvent,
       { type: "tool_result" }
     >[];
     assertEquals(
-      projectedToolResults.length,
+      activeToolResults.length,
       4,
       "Expected 4 tool results in model context",
     );
+    assertEquals(
+      activeToolResults[0].result?.includes("=== MODULE Auth SOURCE CODE ==="),
+      true,
+      "Active-turn tool results must stay full fidelity within the same turn",
+    );
 
-    const firstResult = projectedToolResults[0];
-    const isFirstCompacted = firstResult.result?.includes(
+    // On a subsequent turn after the results have aged past the warm window,
+    // projected context folds the old tool result to Memory TLDR without mutating raw history.
+    for (const e of history) {
+      e.timestamp = baseTime + 1_000;
+    }
+    history.push({
+      id: "p-2",
+      type: "participant_utterance",
+      isOwn: false,
+      name: "user",
+      text: "Follow-up question.",
+      timestamp: Date.now(),
+    });
+    await pipe(
+      injectCallModel(fakeCallModel),
+      agentDeps(history),
+    )(async () => {
+      await runAgent({
+        provider: "moonshot",
+        maxIterations: 4,
+        tools: [inspectTool],
+        prompt: "You are a code inspection agent.",
+        toolOutputScratchPad: scratchPad,
+        timezoneIANA: "UTC",
+      });
+    })();
+
+    const followUpReceived =
+      modelReceivedHistories[modelReceivedHistories.length - 1];
+    const followUpToolResults = followUpReceived.filter((e) =>
+      e.type === "tool_result"
+    ) as Extract<
+      HistoryEvent,
+      { type: "tool_result" }
+    >[];
+    const isFirstCompacted = followUpToolResults[0].result?.includes(
       "Because time has passed, this tool result has been compacted",
-    ) || firstResult.result?.includes("Memory TLDR:");
-
+    ) || followUpToolResults[0].result?.includes("Memory TLDR:");
     assertEquals(
       isFirstCompacted,
       true,
-      "Expected oldest in-flight tool result to be compacted to Memory TLDR in model context, but found:\n" +
-        firstResult.result?.slice(0, 200),
-    );
-
-    // The most recent tool result (from turn 4) should remain in full fidelity
-    const latestResult = projectedToolResults[3];
-    assertEquals(
-      latestResult.result?.includes("=== MODULE Billing SOURCE CODE ==="),
-      true,
-      "Expected most recent tool result to remain full fidelity",
+      "Expected aged prior-turn tool result to compact to Memory TLDR on later turn, but found:\n" +
+        followUpToolResults[0].result?.slice(0, 200),
     );
 
     // Raw history preserves full fidelity for all results

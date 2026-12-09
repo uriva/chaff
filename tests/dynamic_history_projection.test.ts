@@ -202,7 +202,7 @@ Deno.test(
         isOwn: false,
         name: "user",
         text: "Please inspect logs",
-        timestamp: Date.now() - 5000,
+        timestamp: Date.now() - 20 * 60 * 1000,
       },
       {
         id: "call-1",
@@ -210,7 +210,7 @@ Deno.test(
         name: "run_logs",
         parameters: { command: "tail logs" },
         isOwn: true,
-        timestamp: Date.now() - 4000,
+        timestamp: Date.now() - 20 * 60 * 1000 + 1000,
       },
       {
         id: "res-1",
@@ -218,7 +218,7 @@ Deno.test(
         toolCallId: "call-1",
         result: longToolResult,
         isOwn: true,
-        timestamp: Date.now() - 3500,
+        timestamp: Date.now() - 20 * 60 * 1000 + 1500,
       },
       {
         id: "call-2",

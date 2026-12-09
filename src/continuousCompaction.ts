@@ -16,7 +16,7 @@ import {
 const minThreshold = 1500;
 const midThreshold = 5000;
 const warmWindowMinutes = 10;
-const midWindowMinutes = 30;
+const midWindowMinutes = 25;
 
 export const getSpillThreshold = (
   timestamp: number,
