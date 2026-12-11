@@ -18,7 +18,7 @@
     "@std/encoding": "jsr:@std/encoding@^1.0.10",
     "@std/path": "jsr:@std/path@^1.0.8",
     "@uri/inject": "jsr:@uri/inject@0.0.3",
-    "gamla": "jsr:@uri/gamla@0.0.16",
+    "gamla": "jsr:@uri/gamla@0.0.18",
     "js-tiktoken": "npm:js-tiktoken@1.0.21",
     "openai": "npm:openai@5.2.0",
     "openai/resources/index.mjs": "npm:openai@5.2.0/resources/index.mjs",
