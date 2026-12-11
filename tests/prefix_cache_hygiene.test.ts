@@ -1,11 +1,15 @@
 import { assert, assertEquals } from "@std/assert";
-import type { GenerateContentParameters } from "@google/genai";
-import { ThinkingLevel } from "@google/genai";
+import type {
+  GenerateContentParameters,
+  GenerateContentResponse,
+} from "@google/genai";
+import { RequestCacheControlMode, ThinkingLevel } from "@google/genai";
 import { pipe } from "gamla";
 import { z } from "zod/v4";
 import {
   compactToolResultsInMemory,
   type DecisionAnswer,
+  geminiGenText,
   type HistoryEvent,
   injectCallModel,
   injectDecisionModel,
@@ -16,6 +20,11 @@ import {
   type Skill,
   tool,
 } from "../mod.ts";
+import {
+  geminiGenJsonFromConvo,
+  injectGeminiGenerateContent,
+} from "../src/gemini.ts";
+import { buildReq } from "../src/geminiAgent.ts";
 import {
   injectCallModelWrapper,
   learnSkillToolName,
@@ -796,5 +805,67 @@ Deno.test(
       extractPrior(atStart),
       "Prior-turn spilled tool result must NOT be compacted mid-turn as active-turn tool steps accumulate",
     );
+  },
+);
+
+Deno.test(
+  "one-shot Gemini helpers opt out of paid cache writes by default unless enablePromptCache is set, while agent buildReq keeps caching on",
+  async () => {
+    const captured: GenerateContentParameters[] = [];
+    const fakeGenerate = (req: GenerateContentParameters) => {
+      captured.push(req);
+      return Promise.resolve(
+        { text: JSON.stringify({ ok: true }) } as GenerateContentResponse,
+      );
+    };
+
+    const schema = z.object({ ok: z.boolean() });
+    await injectGeminiGenerateContent(fakeGenerate)(async () => {
+      await geminiGenJsonFromConvo(
+        { tier: "pro" },
+        [{ role: "user", content: "summarize this segment" }],
+        schema,
+      );
+      await geminiGenJsonFromConvo(
+        { tier: "pro", enablePromptCache: true },
+        [{ role: "user", content: "shared prefix query" }],
+        schema,
+      );
+      await geminiGenText({ tier: "flash" }, "write a one-shot summary");
+      await geminiGenText(
+        { tier: "flash", enablePromptCache: true },
+        "shared prefix text query",
+      );
+    })();
+
+    assertEquals(captured.length, 4);
+    assertEquals(captured[0].model, "gemini-4-neon");
+    assertEquals(captured[0].config?.cacheControl, {
+      mode: RequestCacheControlMode.OFF,
+    });
+    assertEquals(captured[1].config?.cacheControl, undefined);
+    assertEquals(captured[2].model, "gemini-4-hydrogen");
+    assertEquals(captured[2].config?.cacheControl, {
+      mode: RequestCacheControlMode.OFF,
+    });
+    assertEquals(captured[3].config?.cacheControl, undefined);
+
+    const agentReq = buildReq(
+      ThinkingLevel.HIGH,
+      "You are a helpful assistant.",
+      [],
+      "UTC",
+      undefined,
+    )([
+      {
+        id: "u1",
+        type: "participant_utterance",
+        isOwn: false,
+        name: "user",
+        text: "hello",
+        timestamp: 1_700_000_000_000,
+      },
+    ]);
+    assertEquals(agentReq.config?.cacheControl, undefined);
   },
 );

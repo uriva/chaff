@@ -24,14 +24,14 @@ const decisionProviders: DecisionProvider[] = [
   ...(Deno.env.get("GEMINI_API_KEY") ? ["gemini" as const] : []),
 ];
 
-Deno.test("geminiModelVersions sets pro to gemini-4-carbon and flash to gemini-4-hydrogen", () => {
-  assertEquals(geminiProVersion, "gemini-4-carbon");
+Deno.test("geminiModelVersions sets pro to gemini-4-neon and flash to gemini-4-hydrogen", () => {
+  assertEquals(geminiProVersion, "gemini-4-neon");
   assertEquals(geminiFlashVersion, "gemini-4-hydrogen");
 });
 
 Deno.test("geminiModelVersion resolves lite, pro, and flash", () => {
   assertEquals(geminiModelVersion("lite"), "gemini-3.5-flash-lite");
-  assertEquals(geminiModelVersion("pro"), "gemini-4-carbon");
+  assertEquals(geminiModelVersion("pro"), "gemini-4-neon");
   assertEquals(geminiModelVersion("flash"), "gemini-4-hydrogen");
 });
 

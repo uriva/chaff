@@ -7,6 +7,7 @@ import {
   HarmBlockThreshold,
   HarmCategory,
   type Part,
+  RequestCacheControlMode,
   type ThinkingConfig,
   ThinkingLevel,
 } from "@google/genai";
@@ -251,7 +252,7 @@ type GeminiModelVersions = {
 };
 
 const defaultGeminiModelVersions: GeminiModelVersions = {
-  pro: "gemini-4-carbon",
+  pro: "gemini-4-neon",
   flash: "gemini-4-hydrogen",
   lite: "gemini-3.5-flash-lite",
   fallback: "gemini-3.5-flash-lite",
@@ -326,13 +327,18 @@ const textSafetyCategories = [
   HarmCategory.HARM_CATEGORY_CIVIC_INTEGRITY,
 ];
 
+const oneShotCacheControl = (enablePromptCache?: boolean) =>
+  enablePromptCache
+    ? {}
+    : { cacheControl: { mode: RequestCacheControlMode.OFF } };
+
 export const geminiGenJsonFromConvo: <T extends ZodType>(
   opts: ModelOpts | undefined,
   messages: ChatCompletionMessageParam[],
   zodType: T,
   attachments?: MediaAttachment[],
 ) => Promise<z.infer<T>> = async <T extends ZodType>(
-  { tier, maxOutputTokens, disableThinking }: ModelOpts = {},
+  { tier, maxOutputTokens, disableThinking, enablePromptCache }: ModelOpts = {},
   messages: ChatCompletionMessageParam[],
   zodType: T,
   attachments?: MediaAttachment[],
@@ -386,6 +392,7 @@ export const geminiGenJsonFromConvo: <T extends ZodType>(
             : undefined,
           !disableThinking && resolvedTier !== "lite",
         ),
+        ...oneShotCacheControl(enablePromptCache),
         ...(maxOutputTokens ? { maxOutputTokens } : {}),
       },
       contents: c,
@@ -434,12 +441,12 @@ export const attachmentsToParts = (
   });
 
 export const geminiGenText = async (
-  { tier, maxOutputTokens, disableThinking }: ModelOpts = {},
+  { tier, maxOutputTokens, disableThinking, enablePromptCache }: ModelOpts = {},
   prompt: string,
   attachments: MediaAttachment[] = [],
 ): Promise<string> => {
   const resolvedTier = tier ?? await routeTask(prompt);
-  const req = (model: string) => ({
+  const req = (model: string): GenerateContentParameters => ({
     model,
     config: {
       thinkingConfig: geminiThinkingConfig(
@@ -448,6 +455,7 @@ export const geminiGenText = async (
           : undefined,
         !disableThinking && resolvedTier !== "lite",
       ),
+      ...oneShotCacheControl(enablePromptCache),
       ...(maxOutputTokens ? { maxOutputTokens } : {}),
     },
     contents: [{
@@ -459,10 +467,7 @@ export const geminiGenText = async (
     conditionalRetry(isRetryableError)(
       1000,
       3,
-      () =>
-        new GoogleGenAI({
-          apiKey: accessGeminiToken(),
-        }).models.generateContent(req(model)),
+      () => generateContentInjection.access(req(model)),
     )();
 
   const primaryModel = geminiModelVersion(resolvedTier);

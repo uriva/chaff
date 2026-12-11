@@ -10,6 +10,7 @@ export type ModelOpts = {
   provider?: "google" | "openai" | "gemini";
   disableThinking?: boolean;
   disableDecisionRouting?: boolean;
+  enablePromptCache?: boolean;
 };
 
 const typeAdherenceError = throwerCatcher("AI refused to adhere to typing");
