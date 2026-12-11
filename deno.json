@@ -22,7 +22,7 @@
     "js-tiktoken": "npm:js-tiktoken@1.0.21",
     "openai": "npm:openai@5.2.0",
     "openai/resources/index.mjs": "npm:openai@5.2.0/resources/index.mjs",
-    "rmmbr": "jsr:@uri/rmmbr@0.1.7",
+    "rmmbr": "jsr:@uri/rmmbr@0.1.8",
     "zod": "npm:zod@3.25.57",
     "zod/v4": "npm:zod@3.25.57/v4"
   },
