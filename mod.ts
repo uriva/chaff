@@ -28,6 +28,7 @@ import { validateZodSchema } from "./src/gemini.ts";
 import { inspectMediaUrlTool } from "./src/inspectMediaTool.ts";
 import { kimiAgentCaller } from "./src/kimiAgent.ts";
 import { hasKimiToken } from "./src/kimiJson.ts";
+import { metaAgentCaller } from "./src/metaAgent.ts";
 import type { ThinkingLevel } from "@google/genai";
 
 type AgentSpecForTurn = AgentSpec & {
@@ -68,6 +69,7 @@ const providerCaller = (
     : rawSpec;
   if (spec.provider === "moonshot") return widen(kimiAgentCaller(spec));
   if (spec.provider === "anthropic") return widen(anthropicAgentCaller(spec));
+  if (spec.provider === "meta") return widen(metaAgentCaller(spec));
   const geminiCall = widen(geminiAgentCaller(spec));
   return async (events) => {
     const result = await geminiCall(events);
@@ -100,7 +102,11 @@ const widenPrepare = (fn: (events: any) => Promise<any>) =>
 
 const prepareHistory =
   (spec: AgentSpec) => (events: HistoryEvent[]): Promise<HistoryEvent[]> => {
-    if (spec.provider === "moonshot" || spec.provider === "anthropic") {
+    if (
+      spec.provider === "moonshot" ||
+      spec.provider === "anthropic" ||
+      spec.provider === "meta"
+    ) {
       return Promise.resolve(events);
     }
     return widenPrepare(prepareGeminiHistory)(events);
@@ -440,6 +446,15 @@ export {
   invalidGenJsonMessage,
 } from "./src/genJson.ts";
 export { injectKimiToken, kimiGenJsonFromConvo } from "./src/kimiJson.ts";
+export {
+  hasMetaToken,
+  injectMetaBaseUrl,
+  injectMetaModel,
+  injectMetaToken,
+  metaDefaultBaseUrl,
+  metaGenJsonFromConvo,
+  metaModelVersion,
+} from "./src/metaJson.ts";
 export {
   accessGeminiDecisionToken,
   accessGeminiDecisionUrl,

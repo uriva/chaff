@@ -5,6 +5,7 @@ import type { MediaAttachment } from "./agent.ts";
 import { decide, isDecisionField, isStringField } from "./decisionModel.ts";
 import { geminiGenJsonFromConvo } from "./gemini.ts";
 import { kimiGenJsonFromConvo } from "./kimiJson.ts";
+import { metaGenJsonFromConvo } from "./metaJson.ts";
 import { openAiGenJsonFromConvo, structuredMsgs } from "./openai.ts";
 import {
   invalidGenJsonMessage,
@@ -39,6 +40,12 @@ export const genJsonFromConvo = async <T extends ZodType>(
     return validateAgainstSchema(
       zodType,
       await openAiGenJsonFromConvo(opts, messages, zodType),
+    );
+  }
+  if (provider === "meta") {
+    return validateAgainstSchema(
+      zodType,
+      await metaGenJsonFromConvo(opts, messages, zodType, attachments),
     );
   }
   const result = await routeGeminiWithKimiBlockedFallback(

@@ -996,7 +996,7 @@ export const accessCallModel = callModelInjection.access;
 // prompt so caches can include it in their key — the system prompt carries the
 // full skill/instruction text, and two runs with identical history but a
 // changed prompt (e.g. an edited skill) must NOT collide in the cache.
-export type Provider = "google" | "moonshot" | "anthropic" | undefined;
+export type Provider = "google" | "moonshot" | "anthropic" | "meta" | undefined;
 
 export type CallModelWrapper = (args: {
   provider: Provider;
@@ -4112,7 +4112,7 @@ export type AgentSpec = AgentInputs & {
   hardMaxIterations?: number;
   maxTurnDurationMs?: number;
   disableStreaming?: boolean;
-  provider?: "google" | "moonshot" | "anthropic";
+  provider?: "google" | "moonshot" | "anthropic" | "meta";
   compactHistory?: (history: HistoryEvent[]) => Promise<void>;
   historyCompactionTokenThreshold?: number;
   emergencyMidRunCompactionTokenThreshold?: number;

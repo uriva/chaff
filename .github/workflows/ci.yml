@@ -46,6 +46,7 @@ jobs:
           if [ -z "$TEST_PROVIDER" ]; then
             deno test -A \
               tests/compaction.test.ts \
+              tests/meta_agent.test.ts \
               tests/output_sanitization.test.ts \
               tests/pure_logic.test.ts \
               tests/thought_duplication.test.ts \

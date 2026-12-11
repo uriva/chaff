@@ -7,6 +7,7 @@ import {
   injectCacher,
   injectGeminiToken,
   injectKimiToken,
+  injectMetaToken,
   injectOpenAiToken,
   overrideIdGenerator,
   overrideTime,
@@ -137,6 +138,13 @@ const rmmbrCacher = (cacheId: string, ttlSeconds?: number) =>
     token: rmmbrToken,
   }) as Injector;
 
+const optionalMetaToken = Deno.env.get("MODEL_API_KEY") ??
+  Deno.env.get("META_API_KEY");
+
+const injectOptionalMetaToken: Injector = optionalMetaToken
+  ? injectMetaToken(optionalMetaToken)
+  : ((f) => f) as Injector;
+
 export const injectSecrets = pipe(
   flushRmmbr,
   injectDeterministic,
@@ -151,6 +159,7 @@ export const injectSecrets = pipe(
   injectGeminiToken(requireEnv("GEMINI_API_KEY")),
   injectKimiToken(requireEnv("KIMI_API_KEY")),
   injectAnthropicToken(requireEnv("ANTHROPIC_API_KEY")),
+  injectOptionalMetaToken,
 );
 
 export const agentDeps = (inMemoryHistory: HistoryEvent[]): Injector =>
@@ -165,13 +174,13 @@ export const agentDeps = (inMemoryHistory: HistoryEvent[]): Injector =>
 // Run agent with a specific provider. Caching (via injectSecrets) applies
 // regardless of which path is used; the wrapper reads provider from spec.
 export const runWithProvider =
-  (provider: "google" | "moonshot" | "anthropic" | undefined) =>
+  (provider: "google" | "moonshot" | "anthropic" | "meta" | undefined) =>
   async (spec: AgentSpec): Promise<void> => {
     await runAgent({ ...spec, provider });
     await waitAllPreModelDecisions();
   };
 
-// Run the same test with all providers (Google, Moonshot, Anthropic).
+// Run the same test with all providers (Google, Moonshot, Anthropic, Meta).
 // Set geminiOnly=true for tests that use Gemini-specific features/mock data
 export const runForAllProviders = (
   testName: string,
@@ -189,16 +198,19 @@ export const runForAllProviders = (
     ? "google"
     : requestedProvider;
   if (
-    normalizedProvider !== "google" && normalizedProvider !== "moonshot" &&
-    normalizedProvider !== "anthropic"
+    normalizedProvider !== "google" &&
+    normalizedProvider !== "moonshot" &&
+    normalizedProvider !== "anthropic" &&
+    normalizedProvider !== "meta"
   ) {
     throw new Error(
-      `Invalid TEST_PROVIDER: ${requestedProvider}. Expected one of: google, moonshot, anthropic, gemini.`,
+      `Invalid TEST_PROVIDER: ${requestedProvider}. Expected one of: google, moonshot, anthropic, meta, gemini.`,
     );
   }
 
   if (normalizedProvider === "moonshot" && geminiOnly) return;
   if (normalizedProvider === "anthropic" && geminiOnly) return;
+  if (normalizedProvider === "meta" && geminiOnly) return;
 
   const runWithSelectedProvider = normalizedProvider === "google"
     ? runWithProvider(undefined)

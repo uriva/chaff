@@ -41,9 +41,9 @@ vs. re-sent per model call, and extra model calls):
 # Architecture & Testing
 
 - **`agent.ts` is provider-agnostic:** It must not import provider-specific
-  files (`geminiAgent.ts`, `anthropicAgent.ts`, `kimiAgent.ts`). Provider
-  dispatch lives in `mod.ts` under `providerCaller`. Factor provider-specific
-  behavior behind an injection point.
+  files (`geminiAgent.ts`, `anthropicAgent.ts`, `kimiAgent.ts`, `metaAgent.ts`).
+  Provider dispatch lives in `mod.ts` under `providerCaller`. Factor
+  provider-specific behavior behind an injection point.
 - **Provider-agnostic loop invariants → inject a fake `CallModel`:** Tests for
   `runAgent` invariants (streaming contract, iteration logic, event emission)
   should use `injectCallModel(fake)` rather than hitting live providers (see

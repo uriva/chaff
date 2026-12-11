@@ -43,6 +43,8 @@ await build({
       "gemini",
       "anthropic",
       "kimi",
+      "meta",
+      "muse-ember",
     ],
     engines: {
       node: ">=20",
