@@ -301,3 +301,231 @@ Deno.test(
     );
   },
 );
+
+Deno.test(
+  "runAgent evaluates emergency mid-run compaction on projected history and respects emergencyMidRunCompactionTokenThreshold",
+  async () => {
+    const now = Date.now();
+    const hugeToolOutput = "verbose raw command output line with details\n"
+      .repeat(5_000);
+    // 4 prior-turn tool results (>120k raw tokens) from 35m ago that continuousCompaction
+    // folds down to tiny TLDR placeholders (~1k tokens) in projected model context.
+    const foldedHistory: HistoryEvent[] = [
+      ...[0, 1, 2, 3].flatMap((i): HistoryEvent[] => [
+        {
+          id: `old-call-${i}`,
+          type: "tool_call",
+          isOwn: true,
+          name: "run_query",
+          parameters: { i },
+          timestamp: now - (40 - i) * 60_000,
+        },
+        {
+          id: `old-res-${i}`,
+          type: "tool_result",
+          isOwn: true,
+          toolCallId: `old-call-${i}`,
+          result: hugeToolOutput,
+          timestamp: now - (40 - i) * 60_000 + 1_000,
+        },
+      ]),
+      {
+        id: "old-reply",
+        type: "own_utterance",
+        isOwn: true,
+        text: "Finished prior batch.",
+        timestamp: now - 30 * 60_000,
+      },
+      {
+        id: "current-user",
+        type: "participant_utterance",
+        isOwn: false,
+        name: "user",
+        text: "Run one quick follow-up check.",
+        timestamp: now,
+      },
+    ];
+
+    const stepTool = tool({
+      name: "small_check",
+      description: "Run a quick check",
+      parameters: z.object({ n: z.number() }),
+      handler: ({ n }) => Promise.resolve(`check ${n} ok`),
+    });
+
+    const scratch = new Map<string, string>();
+    let step = 0;
+    let midLoopCompactions = 0;
+
+    await pipe(
+      injectCallModel(async () => {
+        const curr = step++;
+        await delay(15);
+        if (curr < 2) {
+          return [{
+            id: `check-call-${curr}`,
+            type: "tool_call" as const,
+            isOwn: true,
+            name: "small_check",
+            parameters: { n: curr },
+            timestamp: Date.now(),
+          }];
+        }
+        return [ownUtteranceTurn("All checks passed.")];
+      }),
+      agentDeps(foldedHistory),
+    )(() =>
+      runAgent({
+        maxIterations: 6,
+        tools: [stepTool],
+        prompt: "You are an assistant.",
+        timezoneIANA: "UTC",
+        historyCompactionTokenThreshold: 25_000,
+        toolOutputScratchPad: {
+          get: (id) => Promise.resolve(scratch.get(id)),
+          set: (id, content) => {
+            scratch.set(id, content);
+            return Promise.resolve();
+          },
+        },
+        compactHistory: () => {
+          if (step <= 2) midLoopCompactions++;
+          return Promise.resolve();
+        },
+      })
+    )();
+
+    await delay(60);
+    assertEquals(
+      midLoopCompactions,
+      0,
+      `Expected 0 mid-loop emergency compactions when projected history is already folded small, got ${midLoopCompactions}`,
+    );
+
+    // Also verify emergencyMidRunCompactionTokenThreshold overrides the 100k default
+    const hugeChunk = "emergency runaway payload token block ".repeat(4_500);
+    const largeUnfoldedHistory: HistoryEvent[] = [
+      ...Array.from({ length: 5 }, (_, i) => ({
+        id: `large-u-${i}`,
+        type: "own_utterance" as const,
+        isOwn: true as const,
+        text: `Block ${i}: ${hugeChunk}`,
+        timestamp: now - (10 - i) * 10_000,
+      })),
+      participantUtteranceTurn({ name: "user", text: "Continue task" }),
+    ];
+
+    let step2 = 0;
+    let midLoopCompactions2 = 0;
+    await pipe(
+      injectCallModel(async () => {
+        const curr = step2++;
+        await delay(15);
+        if (curr < 2) {
+          return [{
+            id: `check2-call-${curr}`,
+            type: "tool_call" as const,
+            isOwn: true,
+            name: "small_check",
+            parameters: { n: curr },
+            timestamp: Date.now(),
+          }];
+        }
+        return [ownUtteranceTurn("Done.")];
+      }),
+      agentDeps(largeUnfoldedHistory),
+    )(() =>
+      runAgent({
+        maxIterations: 6,
+        tools: [stepTool],
+        prompt: "You are an assistant.",
+        timezoneIANA: "UTC",
+        historyCompactionTokenThreshold: 25_000,
+        emergencyMidRunCompactionTokenThreshold: 250_000,
+        compactHistory: () => {
+          if (step2 <= 2) midLoopCompactions2++;
+          return Promise.resolve();
+        },
+      })
+    )();
+
+    await delay(60);
+    assertEquals(
+      midLoopCompactions2,
+      0,
+      `Expected 0 mid-loop compactions when projected history (~135k) is below emergencyMidRunCompactionTokenThreshold (250k), got ${midLoopCompactions2}`,
+    );
+  },
+);
+
+Deno.test(
+  "runAgent skips compaction on hardMaxIterations force-stop when skipCompactionOnForcedStop is true",
+  async () => {
+    const chunkPayload = "detailed context entry ".repeat(2_000);
+    const history: HistoryEvent[] = [
+      {
+        id: "prior-u-force",
+        type: "participant_utterance",
+        isOwn: false,
+        name: "user",
+        text: `Background: ${chunkPayload}`,
+        timestamp: Date.now() - 60_000,
+      },
+      {
+        id: "prior-a-force",
+        type: "own_utterance",
+        isOwn: true,
+        text: `Acknowledged: ${chunkPayload}`,
+        timestamp: Date.now() - 50_000,
+      },
+      participantUtteranceTurn({ name: "user", text: "Keep working." }),
+    ];
+
+    const workTool = tool({
+      name: "do_work",
+      description: "Perform one unit of work",
+      parameters: z.object({ step: z.number() }),
+      handler: ({ step }) => Promise.resolve(`completed step ${step}`),
+    });
+
+    let callIdx = 0;
+    let compactCalls = 0;
+
+    await pipe(
+      injectCallModel(() => {
+        const curr = callIdx++;
+        return Promise.resolve([{
+          id: `work-call-${curr}`,
+          type: "tool_call" as const,
+          isOwn: true,
+          name: "do_work",
+          parameters: { step: curr },
+          timestamp: Date.now(),
+        }]);
+      }),
+      agentDeps(history),
+    )(() =>
+      runAgent({
+        maxIterations: 2,
+        hardMaxIterations: 2,
+        suppressForcedStopUtterance: true,
+        skipCompactionOnForcedStop: true,
+        tools: [workTool],
+        prompt: "You are a background worker.",
+        timezoneIANA: "UTC",
+        historyCompactionTokenThreshold: 5_000,
+        compactHistory: () => {
+          compactCalls++;
+          return Promise.resolve();
+        },
+      })
+    )();
+
+    await delay(60);
+    assertEquals(
+      compactCalls,
+      0,
+      `Expected 0 compactHistory calls when force-stopped with skipCompactionOnForcedStop=true, got ${compactCalls}`,
+    );
+  },
+);

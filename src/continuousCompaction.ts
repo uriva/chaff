@@ -283,6 +283,12 @@ export const compactToolResultsInMemory = async (
   { setScratch, generateTLDR, activeTurnStartedAt }: CompactionOptions,
 ): Promise<HistoryEvent[]> => {
   const pairs = groupToolCallPairs(events).filter(isNonLifecycleToolPair);
+  const frozenPriorPairCount = activeTurnStartedAt === undefined
+    ? pairs.length
+    : pairs.filter((pair) => {
+      const res = pair.find((e) => e.type === "tool_result");
+      return res !== undefined && res.timestamp < activeTurnStartedAt;
+    }).length;
   const resultCandidates: {
     toolCall: HistoryEvent & { type: "tool_call" };
     toolResult: HistoryEvent & { type: "tool_result" };
@@ -294,7 +300,6 @@ export const compactToolResultsInMemory = async (
 
   for (let i = 0; i < pairs.length; i++) {
     const pair = pairs[i];
-    const toolStepDistance = pairs.length - 1 - i;
     const toolCall = pair.find((
       e,
     ): e is Extract<HistoryEvent, { type: "tool_call" }> =>
@@ -305,6 +310,12 @@ export const compactToolResultsInMemory = async (
     ): e is Extract<HistoryEvent, { type: "tool_result" }> =>
       e.type === "tool_result"
     );
+    const isPriorTurnResult = activeTurnStartedAt !== undefined &&
+      toolResult !== undefined &&
+      toolResult.timestamp < activeTurnStartedAt;
+    const toolStepDistance = isPriorTurnResult
+      ? Math.max(0, frozenPriorPairCount - 1 - i)
+      : pairs.length - 1 - i;
 
     if (
       toolCall &&

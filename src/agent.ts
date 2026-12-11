@@ -4115,6 +4115,7 @@ export type AgentSpec = AgentInputs & {
   provider?: "google" | "moonshot" | "anthropic";
   compactHistory?: (history: HistoryEvent[]) => Promise<void>;
   historyCompactionTokenThreshold?: number;
+  emergencyMidRunCompactionTokenThreshold?: number;
   summaryRollupTokenThreshold?: number;
   enableCleanActiveMemory?: boolean;
   enableAutoMemoryCleanup?: boolean;
@@ -4139,6 +4140,9 @@ export type AgentSpec = AgentInputs & {
   // Suppress emitting forcedStopUtterance when budget force-stop is reached
   // (e.g. non-user-facing background threads handled by an outer harness).
   suppressForcedStopUtterance?: boolean;
+  // Skip scheduling background history compaction on budget force-stop when an
+  // outer harness immediately resumes with a continuation slice on warm cache.
+  skipCompactionOnForcedStop?: boolean;
 };
 
 const hasEmojiFlood = (events: HistoryEvent[]) =>
@@ -4633,7 +4637,9 @@ export const runAbstractAgent = (
         ) {
           await outputEvent(ownUtteranceTurn(forcedStopUtterance));
         }
-        scheduleHistoryCompaction(spec, await getHistory());
+        if (!spec.skipCompactionOnForcedStop) {
+          scheduleHistoryCompaction(spec, await getHistory());
+        }
         return;
       }
       progressState.stopAdviceCount = progress.stopAdviceCount;
@@ -4663,6 +4669,7 @@ export const runAbstractAgent = (
           maybeScheduleEmergencyMidRunCompaction(
             spec,
             history,
+            normalizedHistory,
             midRunCompactionState,
           )
         );
@@ -4934,19 +4941,23 @@ const midRunEmergencyThreshold = (threshold: number): number =>
 
 // Mid-loop history rewrites invalidate provider prefix caches on the next tool
 // iteration and thrash when a bot's static prompt is large. Only compact
-// mid-loop if history itself crosses a high emergency ceiling and has grown
-// meaningfully since any previous emergency compaction.
+// mid-loop if projected model context itself crosses a high emergency ceiling
+// and has grown meaningfully since any previous emergency compaction.
 const maybeScheduleEmergencyMidRunCompaction = (
   spec: AgentSpec,
-  history: HistoryEvent[],
+  rawHistory: HistoryEvent[],
+  projectedHistory: HistoryEvent[],
   state: MidRunCompactionState,
 ): void => {
   const compactHistory = spec.compactHistory;
   const threshold = spec.historyCompactionTokenThreshold;
   if (!compactHistory || !threshold) return;
-  const emergencyThreshold = midRunEmergencyThreshold(threshold);
-  if (estimateHistoryTokensUpperBound(history) < emergencyThreshold) return;
-  accessTokenCounter(history).then((historyTokens) => {
+  const emergencyThreshold = spec.emergencyMidRunCompactionTokenThreshold ??
+    midRunEmergencyThreshold(threshold);
+  if (estimateHistoryTokensUpperBound(projectedHistory) < emergencyThreshold) {
+    return;
+  }
+  accessTokenCounter(projectedHistory).then((historyTokens) => {
     const nextTrigger = Math.max(
       emergencyThreshold,
       state.lastCompactedTokens > 0
@@ -4955,7 +4966,7 @@ const maybeScheduleEmergencyMidRunCompaction = (
     );
     if (historyTokens < nextTrigger) return;
     state.lastCompactedTokens = historyTokens;
-    return compactHistory(history);
+    return compactHistory(rawHistory);
   });
 };
 

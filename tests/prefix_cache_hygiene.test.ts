@@ -709,3 +709,92 @@ Deno.test(
     );
   },
 );
+
+Deno.test(
+  "continuousCompaction freezes prior-turn spilled toolStepDistance across active-turn tool steps so prefix stays byte-identical",
+  async () => {
+    const turnStart = 1_700_000_000_000;
+    const scratch = new Map<string, string>();
+    const setScratch = (id: string, content: string): Promise<void> => {
+      scratch.set(id, content);
+      return Promise.resolve();
+    };
+    const priorSpilledResult = "log-entry-row\n".repeat(450) +
+      '\n\n[Tool output was truncated (30000 chars, 2500 lines total). If you need more of the content or want to search through it, you can call read_scratch_file({id: "prior-spill-call", startLine: 451})]';
+
+    const baseHistory: HistoryEvent[] = [
+      {
+        id: "prior-spill-call",
+        type: "tool_call",
+        isOwn: true,
+        name: "read_logs",
+        parameters: { service: "worker" },
+        timestamp: turnStart - 30_000,
+      },
+      {
+        id: "prior-spill-res",
+        type: "tool_result",
+        isOwn: true,
+        toolCallId: "prior-spill-call",
+        result: priorSpilledResult,
+        timestamp: turnStart - 29_000,
+      },
+      {
+        id: "slice-2-prompt",
+        type: "participant_utterance",
+        isOwn: false,
+        name: "system",
+        text: "Continue directly from latest progress.",
+        timestamp: turnStart,
+      },
+    ];
+
+    const historyAfterActiveSteps: HistoryEvent[] = [
+      ...baseHistory,
+      ...[1, 2, 3, 4].flatMap((n): HistoryEvent[] => [
+        {
+          id: `active-call-${n}`,
+          type: "tool_call",
+          isOwn: true,
+          name: "check_step",
+          parameters: { n },
+          timestamp: turnStart + n * 2_000,
+        },
+        {
+          id: `active-res-${n}`,
+          type: "tool_result",
+          isOwn: true,
+          toolCallId: `active-call-${n}`,
+          result: `step-${n}-ok`,
+          timestamp: turnStart + n * 2_000 + 500,
+        },
+      ]),
+    ];
+
+    const atStart = await overrideTime(() => turnStart + 1_000)(() =>
+      compactToolResultsInMemory(baseHistory, {
+        setScratch,
+        activeTurnStartedAt: turnStart,
+      })
+    )();
+    const after4Steps = await overrideTime(() => turnStart + 12_000)(() =>
+      compactToolResultsInMemory(historyAfterActiveSteps, {
+        setScratch,
+        activeTurnStartedAt: turnStart,
+      })
+    )();
+
+    const extractPrior = (events: HistoryEvent[]) => {
+      const found = events.find((e) =>
+        e.id === "prior-spill-res" && e.type === "tool_result"
+      );
+      return found && found.type === "tool_result" ? found.result : undefined;
+    };
+
+    assertEquals(
+      extractPrior(after4Steps),
+      extractPrior(atStart),
+      "Prior-turn spilled tool result must NOT be compacted mid-turn as active-turn tool steps accumulate",
+    );
+  },
+);
