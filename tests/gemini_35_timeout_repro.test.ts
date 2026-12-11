@@ -2,6 +2,7 @@ import { assert } from "@std/assert";
 import { pipe } from "gamla";
 import { z } from "zod/v4";
 import {
+  geminiFlashVersion,
   injectGeminiModelCallTimeoutMs,
   injectGeminiModelVersions,
   tool,
@@ -18,7 +19,7 @@ const canRunLiveGemini = Deno.env.get("TEST_PROVIDER") === "google" &&
   !!Deno.env.get("GEMINI_API_KEY");
 
 const reproModel = Deno.env.get("GEMINI_REPRO_MODEL") ??
-  "gemini-3-flash-preview";
+  geminiFlashVersion;
 const reproTimeoutMs = Number(
   Deno.env.get("GEMINI_REPRO_TIMEOUT_MS") ?? 90_000,
 );
