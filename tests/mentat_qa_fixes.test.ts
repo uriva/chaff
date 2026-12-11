@@ -11,6 +11,7 @@ import {
   injectOutputEvent,
   learnSkillToolName,
   normalizeHistoryForModel,
+  ownThoughtTurnWithMetadata,
   ownUtteranceTurn,
   participantUtteranceTurn,
   type Skill,
@@ -290,6 +291,87 @@ Deno.test(
       `expected concurrent auto-learn + model learn_skill + redundant re-learn to coalesce to 1 active learn_skill event, got ${learnCalls.length}: ${
         JSON.stringify(learnCalls)
       }`,
+    );
+  },
+);
+
+Deno.test(
+  "redundant learn_skill paired with own_thought injects already-active correction instead of looping on orphaned thoughts",
+  async () => {
+    const prefsSkill: Skill = {
+      name: "email_preferences",
+      description: "Manage email notification preferences.",
+      instructions: "Call unsubscribe_from_emails to opt a user out.",
+      tools: [{
+        name: "unsubscribe_from_emails",
+        description: "Unsubscribe the user from emails.",
+        parameters: z.object({}),
+        handler: () => Promise.resolve("unsubscribed"),
+      }],
+    };
+    const history: HistoryEvent[] = [
+      participantUtteranceTurn({ name: "user", text: "Unsubscribe me" }),
+    ];
+    const seenCorrectionOnRetry = { found: false };
+    const counter = { iter: 0 };
+
+    await pipe(
+      inMemoryDeps(history),
+      injectDecisionModel(() => Promise.resolve({})),
+      injectCallModel((events) => {
+        counter.iter += 1;
+        if (counter.iter === 1) {
+          return Promise.resolve([
+            toolUseTurn({
+              name: learnSkillToolName,
+              args: { skillName: "email_preferences" },
+            }),
+          ]);
+        }
+        if (counter.iter === 2) {
+          return Promise.resolve([
+            ownThoughtTurnWithMetadata(
+              "I should learn email_preferences before unsubscribing.",
+              { type: "gemini", responseId: "resp-2", thoughtSignature: "" },
+            ),
+            toolUseTurn({
+              name: learnSkillToolName,
+              args: { skillName: "email_preferences" },
+            }),
+          ]);
+        }
+        seenCorrectionOnRetry.found = events.some(
+          (e) =>
+            e.type === "own_thought" &&
+            e.text.includes("email_preferences") &&
+            e.text.includes("already active"),
+        );
+        return Promise.resolve([
+          ownUtteranceTurn("You have been unsubscribed."),
+        ]);
+      }),
+    )(() =>
+      runAgent({
+        prompt: "You are a helpful assistant.",
+        tools: [],
+        skills: [prefsSkill],
+        maxIterations: 5,
+        timezoneIANA: "UTC",
+      })
+    )();
+
+    assertEquals(
+      seenCorrectionOnRetry.found,
+      true,
+      "Expected redundant learn_skill paired with own_thought to inject already-active correction notice into ephemeralHistory",
+    );
+    assertEquals(
+      history.filter((e) =>
+        e.type === "own_thought" &&
+        e.text.includes("I should learn email_preferences")
+      ).length,
+      0,
+      "Orphaned thought from dropped redundant learn_skill must not be persisted to permanent history",
     );
   },
 );

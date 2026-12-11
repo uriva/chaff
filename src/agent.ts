@@ -4791,7 +4791,12 @@ export const runAbstractAgent = (
           activeSkillNames(latestHistoryBeforeEmit),
           emitWithoutDupUnlearns,
         );
-      if (nonempty(droppedSkills) && empty(deduplicatedEmit)) {
+      if (
+        nonempty(droppedSkills) &&
+        !deduplicatedEmit.some((ev) =>
+          ev.type !== "own_thought" && ev.type !== "do_nothing"
+        )
+      ) {
         const wasAlreadyActiveBeforeCall = droppedSkills.every((s) =>
           activeBeforeModelCall.has(s)
         );
