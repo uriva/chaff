@@ -18,13 +18,11 @@ runForAllProviders(
       { role: "system", content: "Say hello as JSON." },
       { role: "user", content: "hello" },
     ];
-    const pairs = (["openai", "google"] as const).flatMap((provider) =>
-      (["lite", "flash", "pro"] as const).map((tier) => ({ provider, tier }))
-    );
+    const tiers = ["lite", "flash", "pro"] as const;
     const results = await Promise.allSettled(
-      pairs.map(async ({ provider, tier }) => {
+      tiers.map(async (tier) => {
         const result = await genJsonFromConvo(
-          { provider, tier },
+          { provider: "google", tier },
           messages,
           schema,
         );

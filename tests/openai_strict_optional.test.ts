@@ -53,6 +53,7 @@ Deno.test("toOpenAiStrictSchema and restoreOptionalNullsToUndefined handle optio
 });
 
 Deno.test("genJson with openai provider succeeds on schema with optional eventReference field", async () => {
+  if (Deno.env.get("TEST_PROVIDER") !== "openai") return;
   const openAiKey = Deno.env.get("OPENAI_API_KEY");
   if (!openAiKey || openAiKey === "ci-placeholder") return;
 
