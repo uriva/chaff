@@ -125,6 +125,8 @@ const tokenUsage: Injection<
 > = context((_: TokenUsage, _2: string) => {});
 
 export const injectTokenUsage = tokenUsage.inject;
+export const reportTokenUsage = (usage: TokenUsage, model: string) =>
+  tokenUsage.access(usage, model);
 
 const finishReasonSink: Injection<(reason: string) => void> = context(
   (_: string) => {},

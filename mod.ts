@@ -454,13 +454,20 @@ export {
 } from "./src/genJson.ts";
 export { injectKimiToken, kimiGenJsonFromConvo } from "./src/kimiJson.ts";
 export {
+  accessMetaModel,
   hasMetaToken,
   injectMetaBaseUrl,
   injectMetaModel,
+  injectMetaResponse,
+  injectMetaResponseStream,
   injectMetaToken,
   metaDefaultBaseUrl,
   metaGenJsonFromConvo,
   metaModelVersion,
+  type MetaResponseObject,
+  type MetaResponseRequest,
+  type MetaResponseUsage,
+  type MetaStreamEvent,
 } from "./src/metaJson.ts";
 export {
   accessGeminiDecisionToken,

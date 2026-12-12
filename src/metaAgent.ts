@@ -24,6 +24,7 @@ import {
 } from "./agent.ts";
 import { isCompactedSummaryText } from "./compaction.ts";
 import { zodToGeminiParameters } from "./gemini.ts";
+import { reportTokenUsage, type TokenUsage } from "./geminiAgent.ts";
 import {
   appendInternalSentTimestamp,
   emptyToolOutputPlaceholder,
@@ -48,6 +49,7 @@ import {
   type MetaResponseObject,
   type MetaResponseOutputItem,
   type MetaResponseRequest,
+  type MetaResponseUsage,
 } from "./metaJson.ts";
 import { isRetryableError, normalizeError } from "./utils.ts";
 
@@ -700,6 +702,27 @@ const parseMetaOutputItems = (
   return { parts, reasoningItems, reasoningSummary };
 };
 
+const metaUsageToTokenUsage = (usage?: MetaResponseUsage): TokenUsage => {
+  if (!usage) return {};
+  const reasoning = usage.output_tokens_details?.reasoning_tokens;
+  const candidates = usage.output_tokens !== undefined
+    ? Math.max(0, usage.output_tokens - (reasoning ?? 0))
+    : undefined;
+  return {
+    ...(usage.input_tokens !== undefined
+      ? { promptTokenCount: usage.input_tokens }
+      : {}),
+    ...(usage.input_tokens_details?.cached_tokens !== undefined
+      ? { cachedContentTokenCount: usage.input_tokens_details.cached_tokens }
+      : {}),
+    ...(candidates !== undefined ? { candidatesTokenCount: candidates } : {}),
+    ...(reasoning !== undefined ? { thoughtsTokenCount: reasoning } : {}),
+    ...(usage.total_tokens !== undefined
+      ? { totalTokenCount: usage.total_tokens }
+      : {}),
+  };
+};
+
 const rawCallMeta = async ({
   req,
   disableStreaming,
@@ -715,6 +738,7 @@ const rawCallMeta = async ({
     if (response.status === "failed" || response.error) {
       throw buildMetaStreamError(response.error);
     }
+    await reportTokenUsage(metaUsageToTokenUsage(response.usage), req.model);
     const parsed = parseMetaOutputItems(response.output ?? []);
     if (parsed.reasoningSummary) {
       await handleStreamThinkingChunk(parsed.reasoningSummary);
@@ -785,6 +809,11 @@ const rawCallMeta = async ({
   }
 
   const fallbackSummary = streamedReasoning.join("") || undefined;
+
+  await reportTokenUsage(
+    metaUsageToTokenUsage(completedRef.response?.usage),
+    req.model,
+  );
 
   if (completedRef.response) {
     return parseMetaOutputItems(

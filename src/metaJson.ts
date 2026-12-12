@@ -1,9 +1,9 @@
 import { context, type Injection, type Injector } from "@uri/inject";
-import { empty } from "gamla";
+import { empty, pipe } from "gamla";
 import { OpenAI } from "openai";
 import type { ChatCompletionMessageParam } from "openai/resources/index.mjs";
 import { z, type ZodType } from "zod/v4";
-import type { MediaAttachment } from "./agent.ts";
+import { injectIsMockModel, type MediaAttachment } from "./agent.ts";
 import { makeCache } from "./cacher.ts";
 import {
   isTextLikeGeminiMimeType,
@@ -243,9 +243,13 @@ const metaResponseStreamInjection: Injection<
   typeof createMetaResponseStream
 > = context(createMetaResponseStream);
 
-export const injectMetaResponse = metaResponseInjection.inject;
+export const injectMetaResponse = (fn: typeof createMetaResponse): Injector =>
+  pipe(metaResponseInjection.inject(fn), injectIsMockModel(() => true));
 export const accessMetaResponse = metaResponseInjection.access;
-export const injectMetaResponseStream = metaResponseStreamInjection.inject;
+export const injectMetaResponseStream = (
+  fn: typeof createMetaResponseStream,
+): Injector =>
+  pipe(metaResponseStreamInjection.inject(fn), injectIsMockModel(() => true));
 export const accessMetaResponseStream = metaResponseStreamInjection.access;
 
 const supportedImageMimeTypes = new Set([

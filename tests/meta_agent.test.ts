@@ -10,6 +10,7 @@ import {
   injectMetaModel,
   injectMetaToken,
   injectOutputEvent,
+  injectTokenUsage,
   metaModelVersion,
   noResponseTag,
   ownThoughtTurn,
@@ -19,6 +20,7 @@ import {
   participantUtteranceTurn,
   runAgent,
   ThinkingLevel,
+  type TokenUsage,
   tool,
   toolResultTurn,
   toolUseTurn,
@@ -635,4 +637,108 @@ Deno.test("genJson with provider: 'meta' uses Responses text.format json_schema 
   const userMsg = capturedReq.input[0];
   assert(userMsg.type === "message" && userMsg.role === "user");
   assert(userMsg.content.some((p) => p.type === "input_image"));
+});
+
+Deno.test("metaAgent reports token usage via injectTokenUsage for non-streaming and streaming calls", async () => {
+  const reported: Array<{ model: string; usage: TokenUsage }> = [];
+  const captureUsage = (usage: TokenUsage, model: string) => {
+    reported.push({ model, usage });
+  };
+
+  const caller = metaAgentCaller({
+    prompt: "You are a concise assistant.",
+    provider: "meta",
+    tools: [],
+    maxIterations: 5,
+    timezoneIANA: "UTC",
+    disableStreaming: true,
+  });
+
+  await pipe(
+    injectTokenUsage(captureUsage),
+    injectMetaResponse(() =>
+      Promise.resolve({
+        id: "resp_usage_1",
+        status: "completed",
+        output: [{
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: "Hi!" }],
+        }],
+        usage: {
+          input_tokens: 120,
+          output_tokens: 70,
+          total_tokens: 190,
+          input_tokens_details: { cached_tokens: 30 },
+          output_tokens_details: { reasoning_tokens: 40 },
+        },
+      })
+    ),
+  )(() =>
+    caller([participantUtteranceTurn({ name: "user", text: "Hello" })])
+  )();
+
+  const streamingCaller = metaAgentCaller({
+    prompt: "You are a concise assistant.",
+    provider: "meta",
+    tools: [],
+    maxIterations: 5,
+    timezoneIANA: "UTC",
+    disableStreaming: false,
+  });
+
+  await pipe(
+    injectTokenUsage(captureUsage),
+    injectMetaResponseStream(() =>
+      Promise.resolve((async function* () {
+        yield { type: "response.output_text.delta", delta: "Streamed!" };
+        yield {
+          type: "response.completed",
+          response: {
+            id: "resp_usage_2",
+            status: "completed",
+            output: [{
+              type: "message",
+              role: "assistant",
+              content: [{ type: "output_text", text: "Streamed!" }],
+            }],
+            usage: {
+              input_tokens: 200,
+              output_tokens: 55,
+              total_tokens: 255,
+              input_tokens_details: { cached_tokens: 50 },
+              output_tokens_details: { reasoning_tokens: 15 },
+            },
+          },
+        };
+      })())
+    ),
+  )(() =>
+    streamingCaller([
+      participantUtteranceTurn({ name: "user", text: "Hello again" }),
+    ])
+  )();
+
+  assertEquals(reported, [
+    {
+      model: metaModelVersion,
+      usage: {
+        promptTokenCount: 120,
+        cachedContentTokenCount: 30,
+        candidatesTokenCount: 30,
+        thoughtsTokenCount: 40,
+        totalTokenCount: 190,
+      },
+    },
+    {
+      model: metaModelVersion,
+      usage: {
+        promptTokenCount: 200,
+        cachedContentTokenCount: 50,
+        candidatesTokenCount: 40,
+        thoughtsTokenCount: 15,
+        totalTokenCount: 255,
+      },
+    },
+  ]);
 });
