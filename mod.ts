@@ -30,6 +30,7 @@ import { inspectMediaUrlTool } from "./src/inspectMediaTool.ts";
 import { kimiAgentCaller } from "./src/kimiAgent.ts";
 import { hasKimiToken } from "./src/kimiJson.ts";
 import { metaAgentCaller } from "./src/metaAgent.ts";
+import { openrouterAgentCaller } from "./src/openrouterAgent.ts";
 import type { ThinkingLevel } from "@google/genai";
 
 type AgentSpecForTurn = AgentSpec & {
@@ -72,6 +73,7 @@ const providerCaller = (
   if (spec.provider === "anthropic") return widen(anthropicAgentCaller(spec));
   if (spec.provider === "meta") return widen(metaAgentCaller(spec));
   if (spec.provider === "deepseek") return widen(deepseekAgentCaller(spec));
+  if (spec.provider === "openrouter") return widen(openrouterAgentCaller(spec));
   const geminiCall = widen(geminiAgentCaller(spec));
   return async (events) => {
     const result = await geminiCall(events);
@@ -108,7 +110,8 @@ const prepareHistory =
       spec.provider === "moonshot" ||
       spec.provider === "anthropic" ||
       spec.provider === "meta" ||
-      spec.provider === "deepseek"
+      spec.provider === "deepseek" ||
+      spec.provider === "openrouter"
     ) {
       return Promise.resolve(events);
     }
@@ -472,6 +475,27 @@ export {
   injectDeepSeekResponseStream,
   injectDeepSeekToken,
 } from "./src/deepseekJson.ts";
+export {
+  accessOpenRouterAutoCostTier,
+  accessOpenRouterModel,
+  autoRouterPluginsForModel,
+  hasOpenRouterToken,
+  injectOpenRouterAutoCostTier,
+  injectOpenRouterBaseUrl,
+  injectOpenRouterModel,
+  injectOpenRouterResponse,
+  injectOpenRouterResponseStream,
+  injectOpenRouterToken,
+  type OpenRouterAutoCostTier,
+  type OpenRouterAutoRouterPlugin,
+  openrouterDefaultBaseUrl,
+  openrouterGenJsonFromConvo,
+  openrouterModelVersion,
+  type OpenRouterResponseObject,
+  type OpenRouterResponseRequest,
+  type OpenRouterResponseUsage,
+  type OpenRouterStreamEvent,
+} from "./src/openrouterJson.ts";
 export {
   accessMetaModel,
   hasMetaToken,

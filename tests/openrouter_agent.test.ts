@@ -1,0 +1,512 @@
+import { assert, assertEquals } from "@std/assert";
+import type { Injector } from "@uri/inject";
+import { pipe } from "gamla";
+import {
+  autoRouterPluginsForModel,
+  genJson,
+  hasOpenRouterToken,
+  type HistoryEvent,
+  injectAccessHistory,
+  injectCacher,
+  injectMetadataStore,
+  injectOpenRouterAutoCostTier,
+  injectOpenRouterModel,
+  injectOpenRouterResponse,
+  injectOpenRouterResponseStream,
+  injectOpenRouterToken,
+  injectOutputEvent,
+  injectTokenUsage,
+  noResponseTag,
+  openrouterModelVersion,
+  ownThoughtTurnWithMetadata,
+  ownUtteranceTurn,
+  ownUtteranceTurnWithMetadata,
+  participantUtteranceTurn,
+  runAgent,
+  ThinkingLevel,
+  type TokenUsage,
+  tool,
+  toolResultTurn,
+  toolUseTurn,
+  toolUseTurnWithMetadata,
+  z,
+} from "../mod.ts";
+import {
+  buildOpenRouterReq,
+  maxOpenRouterCallIdLength,
+  normalizeOpenRouterCallId,
+  openrouterAgentCaller,
+  type OpenRouterMetadata,
+  thinkingLevelToOpenRouterEffort,
+} from "../src/openrouterAgent.ts";
+import type {
+  OpenRouterResponseObject,
+  OpenRouterResponseRequest,
+  OpenRouterStreamEvent,
+} from "../src/openrouterJson.ts";
+import { encodeBase64 } from "../src/runtime.ts";
+
+const noopMetadataStore = () => ({
+  get: () => Promise.resolve(null),
+  set: () => Promise.resolve(),
+  mget: () => Promise.resolve([]),
+});
+
+const memoryCacher =
+  (store: Record<string, unknown>) => (_cacheId: string): Injector =>
+    ((f: (...args: unknown[]) => Promise<unknown>) =>
+    async (...args: unknown[]) => {
+      const key = JSON.stringify(args);
+      if (key in store) return store[key];
+      const result = await f(...args);
+      store[key] = result;
+      return result;
+    }) as Injector;
+
+const createAsyncStream = async function* (
+  events: OpenRouterStreamEvent[],
+): AsyncIterable<OpenRouterStreamEvent> {
+  for (const event of events) {
+    yield event;
+  }
+};
+
+Deno.test("buildOpenRouterReq defaults to openrouter/auto, stateless mode, maps ThinkingLevel, and attaches cost_tier plugin", async () => {
+  const events = [participantUtteranceTurn({ name: "Alice", text: "Hi" })];
+  const weatherTool = tool({
+    name: "get_weather",
+    description: "Get weather",
+    parameters: z.object({ city: z.string() }),
+    handler: () => Promise.resolve("Sunny"),
+  });
+
+  const defaultReq = await buildOpenRouterReq(
+    "You are helpful.",
+    [weatherTool],
+    undefined,
+    "UTC",
+    undefined,
+  )(events);
+
+  assertEquals(defaultReq.model, openrouterModelVersion);
+  assertEquals(defaultReq.model, "openrouter/auto");
+  assertEquals(defaultReq.store, false);
+  assertEquals(defaultReq.reasoning, undefined);
+  assertEquals(defaultReq.plugins, undefined);
+  assertEquals(defaultReq.tools?.length, 1);
+  assertEquals(defaultReq.tools?.[0].type, "function");
+  assertEquals(defaultReq.tools?.[0].name, "get_weather");
+
+  assertEquals(
+    thinkingLevelToOpenRouterEffort(ThinkingLevel.MINIMAL),
+    "minimal",
+  );
+  assertEquals(thinkingLevelToOpenRouterEffort(ThinkingLevel.LOW), "low");
+  assertEquals(thinkingLevelToOpenRouterEffort(ThinkingLevel.MEDIUM), "medium");
+  assertEquals(thinkingLevelToOpenRouterEffort(ThinkingLevel.HIGH), "high");
+  assertEquals(thinkingLevelToOpenRouterEffort(undefined), undefined);
+
+  const lowTierReq = await injectOpenRouterAutoCostTier("low")(async () =>
+    await buildOpenRouterReq(
+      "You are helpful.",
+      [weatherTool],
+      undefined,
+      "UTC",
+      4000,
+      undefined,
+      true,
+      ThinkingLevel.LOW,
+    )(events)
+  )();
+
+  assertEquals(lowTierReq.plugins, [{ id: "auto-router", cost_tier: "low" }]);
+  assertEquals(lowTierReq.reasoning, { effort: "low" });
+  assertEquals(lowTierReq.max_output_tokens, 4000);
+  assertEquals(lowTierReq.tools, undefined);
+
+  const nonAutoModelReq = await pipe(
+    injectOpenRouterModel("deepseek/deepseek-v4.1-flash-1017"),
+    injectOpenRouterAutoCostTier("low"),
+  )(async () =>
+    await buildOpenRouterReq(
+      "You are helpful.",
+      [],
+      undefined,
+      "UTC",
+      undefined,
+    )(events)
+  )();
+
+  assertEquals(nonAutoModelReq.model, "deepseek/deepseek-v4.1-flash-1017");
+  assertEquals(nonAutoModelReq.plugins, undefined);
+
+  assertEquals(autoRouterPluginsForModel("openrouter/auto-beta", "medium"), [
+    { id: "auto-beta-router", cost_tier: "medium" },
+  ]);
+});
+
+Deno.test("buildOpenRouterReq replays reasoning items once per response, scopes metadata to openrouter, tags commentary, and pairs tool outputs", async () => {
+  const reasoningItem = {
+    type: "reasoning" as const,
+    id: "rs_1",
+    content: [{ type: "reasoning_text" as const, text: "Check weather first" }],
+    summary: [{ type: "summary_text" as const, text: "Checking weather" }],
+    encrypted_content: "enc-or-1",
+  };
+  const turnMeta: OpenRouterMetadata = {
+    type: "openrouter",
+    responseId: "resp_1",
+    resolvedModel: "openai/gpt-6.2-sol",
+    reasoningItems: [reasoningItem],
+    phase: "commentary",
+  };
+  const callMeta: OpenRouterMetadata = {
+    type: "openrouter",
+    responseId: "resp_1",
+  };
+
+  const events: HistoryEvent[] = [
+    participantUtteranceTurn({ name: "Alice", text: "Check weather" }),
+    ownThoughtTurnWithMetadata("Check weather first", {
+      type: "openrouter",
+      responseId: "resp_1",
+    }),
+    ownUtteranceTurnWithMetadata("Checking now...", turnMeta),
+    toolUseTurnWithMetadata(
+      { name: "get_weather", args: { city: "Rome" }, id: "call_1" },
+      callMeta,
+    ),
+    toolResultTurn({ toolCallId: "call_1", result: "22C sunny" }),
+    // Foreign provider reasoning must not leak into OpenRouter request
+    toolUseTurnWithMetadata(
+      { name: "get_weather", args: { city: "Paris" }, id: "call_2" },
+      {
+        type: "deepseek",
+        responseId: "resp_ds_1",
+        reasoningItems: [{
+          type: "reasoning",
+          id: "rs_ds_foreign",
+          content: [{ type: "reasoning_text", text: "Foreign reasoning" }],
+        }],
+      },
+    ),
+    toolResultTurn({ toolCallId: "call_2", result: "18C cloudy" }),
+    ownUtteranceTurn("Rome is 22C sunny and Paris is 18C cloudy."),
+  ];
+
+  const req = await buildOpenRouterReq(
+    "You are helpful.",
+    [],
+    undefined,
+    "UTC",
+    undefined,
+  )(events);
+
+  const reasoningItems = req.input.filter((item) => item.type === "reasoning");
+  assertEquals(reasoningItems.length, 1);
+  assertEquals(reasoningItems[0], reasoningItem);
+
+  const commentaryMsg = req.input.find(
+    (item) => item.type === "message" && item.role === "assistant",
+  );
+  assert(commentaryMsg && commentaryMsg.type === "message");
+  assertEquals(
+    commentaryMsg.role === "assistant" ? commentaryMsg.phase : undefined,
+    "commentary",
+  );
+
+  // Sequential tool_call/output turn boundaries must be preserved
+  const itemTypes = req.input.map((item) => item.type);
+  assertEquals(itemTypes, [
+    "message",
+    "reasoning",
+    "message",
+    "function_call",
+    "function_call_output",
+    "function_call",
+    "function_call_output",
+    "message",
+  ]);
+});
+
+Deno.test("buildOpenRouterReq encodes inline images, text attachments, and normalizes long call IDs", async () => {
+  const longId = "call_" + "x".repeat(80);
+  const normalized = normalizeOpenRouterCallId(longId);
+  assert(normalized.length <= maxOpenRouterCallIdLength);
+  assertEquals(normalizeOpenRouterCallId(""), "call_0");
+
+  const textPayload = encodeBase64(new TextEncoder().encode("hello csv"));
+  const events: HistoryEvent[] = [
+    participantUtteranceTurn({
+      name: "Bob",
+      text: "Look at these",
+      attachments: [
+        { kind: "inline", mimeType: "image/jpg", dataBase64: "AQID" },
+        {
+          kind: "inline",
+          mimeType: "text/csv",
+          dataBase64: textPayload,
+          caption: "report.csv",
+        },
+      ],
+    }),
+    toolUseTurn({ name: "inspect", args: {}, id: longId }),
+    toolResultTurn({ toolCallId: longId, result: "ok" }),
+  ];
+
+  const req = await buildOpenRouterReq(
+    "You are helpful.",
+    [],
+    undefined,
+    "UTC",
+    undefined,
+  )(events);
+
+  const userMsg = req.input[0];
+  assert(userMsg.type === "message" && userMsg.role === "user");
+  const imgPart = userMsg.content.find((p) => p.type === "input_image");
+  assertEquals(imgPart, {
+    type: "input_image",
+    image_url: "data:image/jpeg;base64,AQID",
+  });
+  const csvPart = userMsg.content.find(
+    (p) => p.type === "input_text" && p.text.includes("hello csv"),
+  );
+  assert(csvPart);
+
+  const callItem = req.input.find((i) => i.type === "function_call");
+  const outputItem = req.input.find((i) => i.type === "function_call_output");
+  assert(callItem && callItem.type === "function_call");
+  assert(outputItem && outputItem.type === "function_call_output");
+  assertEquals(callItem.call_id, normalized);
+  assertEquals(outputItem.call_id, normalized);
+});
+
+Deno.test("runAgent with provider='openrouter' streams deltas, executes tools, and reports usage against requested model", async () => {
+  const history: HistoryEvent[] = [
+    participantUtteranceTurn({ name: "User", text: "Add 3 and 4" }),
+  ];
+  const capturedReqs: OpenRouterResponseRequest[] = [];
+  const streamedChunks: string[] = [];
+  const streamedThinking: string[] = [];
+  const reportedUsage: Array<{ usage: TokenUsage; model: string }> = [];
+
+  const addTool = tool({
+    name: "add",
+    description: "Add two numbers",
+    parameters: z.object({ a: z.number(), b: z.number() }),
+    handler: ({ a, b }) => Promise.resolve(String(a + b)),
+  });
+
+  const run = pipe(
+    injectMetadataStore(noopMetadataStore),
+    injectAccessHistory(() => Promise.resolve(history)),
+    injectOutputEvent((e) => {
+      history.push(e);
+      return Promise.resolve();
+    }),
+    injectOpenRouterAutoCostTier("low"),
+    injectTokenUsage((usage, model) => {
+      reportedUsage.push({ usage, model });
+    }),
+    injectOpenRouterResponseStream((req) => {
+      capturedReqs.push(req);
+      if (capturedReqs.length === 1) {
+        const events: OpenRouterStreamEvent[] = [
+          { type: "response.reasoning_text.delta", delta: "Need to add." },
+          {
+            type: "response.completed",
+            response: {
+              id: "gen-1",
+              model: "openai/gpt-6.2-sol",
+              status: "completed",
+              output: [
+                {
+                  type: "reasoning",
+                  id: "rs_1",
+                  content: [{ type: "reasoning_text", text: "Need to add." }],
+                },
+                {
+                  type: "function_call",
+                  call_id: "call_add_1",
+                  name: "add",
+                  arguments: JSON.stringify({ a: 3, b: 4 }),
+                },
+              ],
+              usage: {
+                input_tokens: 100,
+                output_tokens: 30,
+                total_tokens: 130,
+                input_tokens_details: { cached_tokens: 20 },
+                output_tokens_details: { reasoning_tokens: 10 },
+              },
+            },
+          },
+        ];
+        return Promise.resolve(createAsyncStream(events));
+      }
+      const events: OpenRouterStreamEvent[] = [
+        { type: "response.output_text.delta", delta: "The sum is " },
+        { type: "response.output_text.delta", delta: "7." },
+        {
+          type: "response.completed",
+          response: {
+            id: "gen-2",
+            model: "z-ai/glm-5.4",
+            status: "completed",
+            output: [{
+              type: "message",
+              role: "assistant",
+              phase: "final_answer",
+              content: [{ type: "output_text", text: "The sum is 7." }],
+            }],
+            usage: {
+              input_tokens: 140,
+              output_tokens: 12,
+              total_tokens: 152,
+            },
+          },
+        },
+      ];
+      return Promise.resolve(createAsyncStream(events));
+    }),
+  )(() =>
+    runAgent({
+      provider: "openrouter",
+      prompt: "You are a calculator.",
+      tools: [addTool],
+      maxIterations: 4,
+      timezoneIANA: "UTC",
+      enableCleanActiveMemory: false,
+      enableHistorySearch: false,
+      onStreamChunk: (c) => {
+        streamedChunks.push(c);
+      },
+      onStreamThinkingChunk: (t) => {
+        streamedThinking.push(t);
+      },
+    })
+  );
+
+  await run();
+
+  assertEquals(capturedReqs.length, 2);
+  assertEquals(capturedReqs[0].model, openrouterModelVersion);
+  assertEquals(capturedReqs[0].plugins, [{
+    id: "auto-router",
+    cost_tier: "low",
+  }]);
+  assertEquals(streamedThinking, ["Need to add."]);
+  assertEquals(streamedChunks, ["The sum is ", "7."]);
+  assertEquals(reportedUsage, [
+    {
+      model: openrouterModelVersion,
+      usage: {
+        promptTokenCount: 100,
+        cachedContentTokenCount: 20,
+        candidatesTokenCount: 20,
+        thoughtsTokenCount: 10,
+        totalTokenCount: 130,
+      },
+    },
+    {
+      model: openrouterModelVersion,
+      usage: {
+        promptTokenCount: 140,
+        candidatesTokenCount: 12,
+        totalTokenCount: 152,
+      },
+    },
+  ]);
+
+  const finalUtterance = history.find((e) => e.type === "own_utterance");
+  assert(finalUtterance && finalUtterance.type === "own_utterance");
+  assertEquals(finalUtterance.text, "The sum is 7.");
+  assertEquals(
+    (finalUtterance.modelMetadata as OpenRouterMetadata | undefined)
+      ?.resolvedModel,
+    "z-ai/glm-5.4",
+  );
+});
+
+Deno.test("openrouterAgentCaller handles disableStreaming and [no response]", async () => {
+  const events = [participantUtteranceTurn({ name: "User", text: "ok" })];
+  const caller = openrouterAgentCaller({
+    provider: "openrouter",
+    prompt: "Be quiet if nothing to say.",
+    tools: [],
+    maxIterations: 1,
+    timezoneIANA: "UTC",
+    disableStreaming: true,
+  });
+
+  const out = await pipe(
+    injectMetadataStore(noopMetadataStore),
+    injectOpenRouterResponse((): Promise<OpenRouterResponseObject> =>
+      Promise.resolve({
+        id: "gen-quiet",
+        model: "openai/gpt-6-luna",
+        status: "completed",
+        output: [{
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: noResponseTag }],
+        }],
+      })
+    ),
+  )(() => caller(events))();
+
+  assertEquals(out.length, 1);
+  assertEquals(out[0].type, "do_nothing");
+});
+
+Deno.test("genJson with provider='openrouter' sends json_schema and attaches auto-router cost_tier", async () => {
+  const capturedReqs: OpenRouterResponseRequest[] = [];
+  const cacheStore: Record<string, unknown> = {};
+  const schema = z.object({ answer: z.number() });
+
+  const result = await pipe(
+    injectCacher(memoryCacher(cacheStore)),
+    injectOpenRouterAutoCostTier("low"),
+    injectOpenRouterResponse((req): Promise<OpenRouterResponseObject> => {
+      capturedReqs.push(req);
+      return Promise.resolve({
+        id: "gen-json-1",
+        model: "z-ai/glm-5.4",
+        status: "completed",
+        output: [{
+          type: "message",
+          role: "assistant",
+          content: [{
+            type: "output_text",
+            text: JSON.stringify({ answer: 4 }),
+          }],
+        }],
+      });
+    }),
+  )(() =>
+    genJson(
+      { provider: "openrouter", tier: "lite" },
+      "Return the sum.",
+      schema,
+    )("2+2")
+  )();
+
+  assertEquals(result, { answer: 4 });
+  assertEquals(capturedReqs.length, 1);
+  assertEquals(capturedReqs[0].model, openrouterModelVersion);
+  assertEquals(capturedReqs[0].plugins, [{
+    id: "auto-router",
+    cost_tier: "low",
+  }]);
+  assertEquals(capturedReqs[0].reasoning, { effort: "low" });
+  assertEquals(capturedReqs[0].text?.format.type, "json_schema");
+});
+
+Deno.test("hasOpenRouterToken reflects injected OpenRouter token", async () => {
+  assertEquals(hasOpenRouterToken(), false);
+  const injected = await injectOpenRouterToken("sk-or-v1-test")(() =>
+    Promise.resolve(hasOpenRouterToken())
+  )();
+  assertEquals(injected, true);
+});

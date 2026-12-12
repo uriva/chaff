@@ -1002,6 +1002,7 @@ export type Provider =
   | "anthropic"
   | "meta"
   | "deepseek"
+  | "openrouter"
   | undefined;
 
 export type CallModelWrapper = (args: {
@@ -4118,7 +4119,13 @@ export type AgentSpec = AgentInputs & {
   hardMaxIterations?: number;
   maxTurnDurationMs?: number;
   disableStreaming?: boolean;
-  provider?: "google" | "moonshot" | "anthropic" | "meta" | "deepseek";
+  provider?:
+    | "google"
+    | "moonshot"
+    | "anthropic"
+    | "meta"
+    | "deepseek"
+    | "openrouter";
   compactHistory?: (history: HistoryEvent[]) => Promise<void>;
   historyCompactionTokenThreshold?: number;
   emergencyMidRunCompactionTokenThreshold?: number;

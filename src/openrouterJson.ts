@@ -1,0 +1,531 @@
+import { context, type Injection, type Injector } from "@uri/inject";
+import { empty, pipe } from "gamla";
+import { OpenAI } from "openai";
+import type { ChatCompletionMessageParam } from "openai/resources/index.mjs";
+import { z, type ZodType } from "zod/v4";
+import { injectIsMockModel, type MediaAttachment } from "./agent.ts";
+import { makeCache } from "./cacher.ts";
+import {
+  isTextLikeGeminiMimeType,
+  maxGeminiTextAttachmentBytes,
+} from "./gemini.ts";
+import { decodeBase64, encodeBase64 } from "./runtime.ts";
+import { type ModelOpts, validateAgainstSchema } from "./utils.ts";
+
+export const openrouterModelVersion = "openrouter/auto";
+export const openrouterDefaultBaseUrl = "https://openrouter.ai/api/v1";
+export const emptyOpenRouterCompletionMessage =
+  "OpenRouter returned an empty completion";
+
+export type OpenRouterAutoCostTier = "low" | "medium" | "high";
+
+export type OpenRouterAutoRouterPlugin = {
+  id: "auto-router" | "auto-beta-router";
+  cost_tier?: OpenRouterAutoCostTier;
+  allowed_models?: string[];
+  excluded_models?: string[];
+};
+
+export type OpenRouterReasoningEffort =
+  | "none"
+  | "minimal"
+  | "low"
+  | "medium"
+  | "high"
+  | "max";
+
+export type OpenRouterReasoningTextPart = {
+  type: "reasoning_text";
+  text: string;
+};
+
+export type OpenRouterReasoningSummary = {
+  type: "summary_text";
+  text: string;
+};
+
+export type OpenRouterReasoningItem = {
+  type: "reasoning";
+  id?: string;
+  content?: OpenRouterReasoningTextPart[];
+  summary?: OpenRouterReasoningSummary[];
+  encrypted_content?: string | null;
+};
+
+export type OpenRouterInputContentPart =
+  | { type: "input_text"; text: string }
+  | { type: "input_image"; image_url: string };
+
+export type OpenRouterOutputTextPart = {
+  type: "output_text";
+  text: string;
+};
+
+export type OpenRouterAssistantPhase = "commentary" | "final_answer";
+
+export type OpenRouterInputItem =
+  | {
+    type: "message";
+    role: "user" | "developer" | "system";
+    content: OpenRouterInputContentPart[];
+  }
+  | {
+    type: "message";
+    role: "assistant";
+    phase?: OpenRouterAssistantPhase;
+    content: OpenRouterOutputTextPart[];
+  }
+  | OpenRouterReasoningItem
+  | {
+    type: "function_call";
+    call_id: string;
+    name: string;
+    arguments: string;
+  }
+  | {
+    type: "function_call_output";
+    call_id: string;
+    output: string;
+  };
+
+export type OpenRouterFunctionTool = {
+  type: "function";
+  name: string;
+  description?: string;
+  parameters: Record<string, unknown>;
+};
+
+export type OpenRouterResponseRequest = {
+  model: string;
+  instructions?: string;
+  input: OpenRouterInputItem[];
+  store: false;
+  plugins?: OpenRouterAutoRouterPlugin[];
+  reasoning?: {
+    effort?: OpenRouterReasoningEffort;
+  };
+  tools?: OpenRouterFunctionTool[];
+  max_output_tokens?: number;
+  text?: {
+    format: {
+      type: "json_schema";
+      name: string;
+      schema: Record<string, unknown>;
+      strict?: boolean;
+    };
+  };
+  stream: boolean;
+};
+
+export type OpenRouterResponseOutputItem =
+  | {
+    type: "reasoning";
+    id?: string;
+    content?: OpenRouterReasoningTextPart[];
+    summary?: OpenRouterReasoningSummary[];
+    encrypted_content?: string | null;
+  }
+  | {
+    type: "message";
+    id?: string;
+    role: "assistant";
+    phase?: string;
+    content?: { type: string; text?: string }[];
+  }
+  | {
+    type: "function_call";
+    id?: string;
+    call_id: string;
+    name: string;
+    arguments: string;
+  };
+
+export type OpenRouterResponseError = {
+  code?: string | null;
+  message?: string;
+};
+
+export type OpenRouterResponseUsage = {
+  input_tokens?: number;
+  output_tokens?: number;
+  total_tokens?: number;
+  input_tokens_details?: { cached_tokens?: number };
+  output_tokens_details?: { reasoning_tokens?: number };
+};
+
+export type OpenRouterResponseObject = {
+  id: string;
+  model?: string;
+  status?: string;
+  output?: OpenRouterResponseOutputItem[];
+  output_text?: string;
+  error?: OpenRouterResponseError | null;
+  usage?: OpenRouterResponseUsage;
+};
+
+export type OpenRouterStreamEvent =
+  | { type: "response.output_text.delta"; delta: string }
+  | { type: "response.reasoning_text.delta"; delta: string }
+  | { type: "response.reasoning_summary_text.delta"; delta: string }
+  | {
+    type: "response.output_item.added";
+    output_index: number;
+    item: OpenRouterResponseOutputItem;
+  }
+  | {
+    type: "response.function_call_arguments.delta";
+    output_index: number;
+    delta: string;
+  }
+  | {
+    type: "response.output_item.done";
+    output_index: number;
+    item: OpenRouterResponseOutputItem;
+  }
+  | { type: "response.completed"; response: OpenRouterResponseObject }
+  | { type: "response.incomplete"; response: OpenRouterResponseObject }
+  | { type: "response.failed"; response?: OpenRouterResponseObject }
+  | { type: "error"; code?: string | null; message?: string }
+  | { type: string };
+
+const openrouterApiKeyInjection: Injection<() => string> = context(
+  (): string => {
+    throw new Error("no OpenRouter API key injected");
+  },
+);
+
+export const injectOpenRouterToken = (token: string): Injector =>
+  openrouterApiKeyInjection.inject(() => token);
+
+const openrouterBaseUrlInjection: Injection<() => string> = context(
+  (): string => openrouterDefaultBaseUrl,
+);
+
+export const injectOpenRouterBaseUrl = (baseUrl: string): Injector =>
+  openrouterBaseUrlInjection.inject(() => baseUrl);
+
+const openrouterModelInjection: Injection<() => string> = context(
+  (): string => openrouterModelVersion,
+);
+
+export const injectOpenRouterModel = (model: string): Injector =>
+  openrouterModelInjection.inject(() => model);
+
+export const accessOpenRouterModel = (): string =>
+  openrouterModelInjection.access();
+
+const openrouterAutoCostTierInjection: Injection<
+  () => OpenRouterAutoCostTier | undefined
+> = context((): OpenRouterAutoCostTier | undefined => undefined);
+
+export const injectOpenRouterAutoCostTier = (
+  costTier: OpenRouterAutoCostTier | undefined,
+): Injector => openrouterAutoCostTierInjection.inject(() => costTier);
+
+export const accessOpenRouterAutoCostTier = ():
+  | OpenRouterAutoCostTier
+  | undefined => openrouterAutoCostTierInjection.access();
+
+export const autoRouterPluginsForModel = (
+  model: string,
+  costTier?: OpenRouterAutoCostTier,
+): OpenRouterAutoRouterPlugin[] => {
+  if (!costTier) return [];
+  if (model === "openrouter/auto") {
+    return [{ id: "auto-router", cost_tier: costTier }];
+  }
+  if (model === "openrouter/auto-beta") {
+    return [{ id: "auto-beta-router", cost_tier: costTier }];
+  }
+  return [];
+};
+
+export const hasOpenRouterToken = (): boolean => {
+  try {
+    return Boolean(String(openrouterApiKeyInjection.access() ?? "").trim());
+  } catch {
+    return false;
+  }
+};
+
+export const openrouterClient = () =>
+  new OpenAI({
+    apiKey: openrouterApiKeyInjection.access(),
+    baseURL: openrouterBaseUrlInjection.access(),
+  });
+
+const createOpenRouterResponse = (
+  req: OpenRouterResponseRequest,
+): Promise<OpenRouterResponseObject> =>
+  openrouterClient().responses.create(
+    // deno-lint-ignore no-explicit-any
+    { ...req, stream: false } as any,
+  ) as unknown as Promise<OpenRouterResponseObject>;
+
+const createOpenRouterResponseStream = (
+  req: OpenRouterResponseRequest,
+): Promise<AsyncIterable<OpenRouterStreamEvent>> =>
+  openrouterClient().responses.create(
+    // deno-lint-ignore no-explicit-any
+    { ...req, stream: true } as any,
+  ) as unknown as Promise<AsyncIterable<OpenRouterStreamEvent>>;
+
+const openrouterResponseInjection: Injection<typeof createOpenRouterResponse> =
+  context(createOpenRouterResponse);
+
+const openrouterResponseStreamInjection: Injection<
+  typeof createOpenRouterResponseStream
+> = context(createOpenRouterResponseStream);
+
+export const injectOpenRouterResponse = (
+  fn: typeof createOpenRouterResponse,
+): Injector =>
+  pipe(openrouterResponseInjection.inject(fn), injectIsMockModel(() => true));
+
+export const accessOpenRouterResponse = openrouterResponseInjection.access;
+
+export const injectOpenRouterResponseStream = (
+  fn: typeof createOpenRouterResponseStream,
+): Injector =>
+  pipe(
+    openrouterResponseStreamInjection.inject(fn),
+    injectIsMockModel(() => true),
+  );
+
+export const accessOpenRouterResponseStream =
+  openrouterResponseStreamInjection.access;
+
+const supportedImageMimeTypes = new Set([
+  "image/jpeg",
+  "image/jpg",
+  "image/png",
+  "image/gif",
+  "image/webp",
+]);
+
+const normalizeMimeType = (mimeType: string): string =>
+  mimeType.split(";")[0].trim().toLowerCase();
+
+const fetchFileAttachmentBase64 = async (
+  attachment: MediaAttachment,
+): Promise<string | null> => {
+  if (attachment.kind !== "file" || !attachment.fileUri) return null;
+  try {
+    const response = await fetch(attachment.fileUri);
+    if (!response.ok) {
+      console.error(`Failed to fetch attachment: ${response.status}`);
+      await response.body?.cancel();
+      return null;
+    }
+    const arrayBuffer = await response.arrayBuffer();
+    return encodeBase64(new Uint8Array(arrayBuffer));
+  } catch (e) {
+    console.error("Error fetching file attachment:", e);
+    return null;
+  }
+};
+
+const decodeTextAttachment = (
+  base64: string,
+  mimeType: string,
+  caption?: string,
+): OpenRouterInputContentPart => {
+  const bytes = decodeBase64(base64);
+  const sliced = bytes.byteLength > maxGeminiTextAttachmentBytes
+    ? bytes.subarray(0, maxGeminiTextAttachmentBytes)
+    : bytes;
+  const decoded = new TextDecoder("utf-8", { fatal: false }).decode(sliced);
+  const label = caption ? `${caption} (${mimeType})` : mimeType;
+  return {
+    type: "input_text",
+    text: `[Attachment: ${label}]\n${decoded}`,
+  };
+};
+
+const base64AttachmentToOpenRouterPart = (
+  mimeType: string,
+  base64: string,
+  caption?: string,
+): OpenRouterInputContentPart => {
+  const normalized = normalizeMimeType(mimeType);
+  if (supportedImageMimeTypes.has(normalized)) {
+    const canonicalMime = normalized === "image/jpg"
+      ? "image/jpeg"
+      : normalized;
+    return {
+      type: "input_image",
+      image_url: `data:${canonicalMime};base64,${base64}`,
+    };
+  }
+  if (isTextLikeGeminiMimeType(normalized)) {
+    return decodeTextAttachment(base64, normalized, caption);
+  }
+  return {
+    type: "input_text",
+    text: `[Attachment: ${caption || mimeType}]`,
+  };
+};
+
+const singleAttachmentToOpenRouterPart = async (
+  att: MediaAttachment,
+): Promise<OpenRouterInputContentPart> => {
+  if (att.kind === "inline") {
+    return base64AttachmentToOpenRouterPart(
+      att.mimeType,
+      att.dataBase64,
+      att.caption,
+    );
+  }
+  const base64 = await fetchFileAttachmentBase64(att);
+  if (base64) {
+    return base64AttachmentToOpenRouterPart(att.mimeType, base64, att.caption);
+  }
+  return {
+    type: "input_text",
+    text: `[File: ${att.caption || att.fileUri}]`,
+  };
+};
+
+export const attachmentsToOpenRouterParts = async (
+  attachments?: MediaAttachment[],
+): Promise<OpenRouterInputContentPart[]> => {
+  if (!attachments || empty(attachments)) return [];
+  return await Promise.all(attachments.map(singleAttachmentToOpenRouterPart));
+};
+
+const messageContentToText = (
+  content: ChatCompletionMessageParam["content"],
+): string => {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .flatMap((part) =>
+      "text" in part && typeof part.text === "string" ? [part.text] : []
+    )
+    .join("\n");
+};
+
+const extractResponseText = (response: OpenRouterResponseObject): string => {
+  if (typeof response.output_text === "string" && response.output_text) {
+    return response.output_text;
+  }
+  return (response.output ?? [])
+    .flatMap((item) =>
+      item.type === "message"
+        ? (item.content ?? []).flatMap((c) =>
+          c.type === "output_text" && typeof c.text === "string" ? [c.text] : []
+        )
+        : []
+    )
+    .join("");
+};
+
+const stripJsonSchemaMeta = (
+  schema: Record<string, unknown>,
+): Record<string, unknown> => {
+  const { $schema: _ignored, ...rest } = schema;
+  return rest;
+};
+
+export const openrouterGenJsonFromConvo = async <T extends ZodType>(
+  opts: ModelOpts,
+  messages: ChatCompletionMessageParam[],
+  zodType: T,
+  attachments?: MediaAttachment[],
+): Promise<z.infer<T>> => {
+  const systemTexts = messages
+    .filter((m) => m.role === "system" || m.role === "developer")
+    .map((m) => messageContentToText(m.content))
+    .filter(Boolean);
+  const nonSystemMessages = messages.filter(
+    (m) => m.role !== "system" && m.role !== "developer",
+  );
+  const attachmentParts = await attachmentsToOpenRouterParts(attachments);
+
+  const rawItems: OpenRouterInputItem[] = nonSystemMessages.map((m) => {
+    const text = messageContentToText(m.content);
+    if (m.role === "assistant") {
+      return {
+        type: "message" as const,
+        role: "assistant" as const,
+        content: [{ type: "output_text" as const, text: text || " " }],
+      };
+    }
+    return {
+      type: "message" as const,
+      role: "user" as const,
+      content: [{ type: "input_text" as const, text: text || " " }],
+    };
+  });
+
+  const lastUserIndex = rawItems.reduce(
+    (idx, item, i) => item.type === "message" && item.role === "user" ? i : idx,
+    -1,
+  );
+
+  const input: OpenRouterInputItem[] = empty(attachmentParts)
+    ? (empty(rawItems)
+      ? [{
+        type: "message",
+        role: "user",
+        content: [{ type: "input_text", text: " " }],
+      }]
+      : rawItems)
+    : lastUserIndex >= 0
+    ? rawItems.map((item, i) =>
+      i === lastUserIndex && item.type === "message" && item.role === "user"
+        ? { ...item, content: [...item.content, ...attachmentParts] }
+        : item
+    )
+    : [
+      ...rawItems,
+      { type: "message", role: "user", content: attachmentParts },
+    ];
+
+  const schema = stripJsonSchemaMeta(
+    z.toJSONSchema(zodType) as Record<string, unknown>,
+  );
+  const effort: OpenRouterReasoningEffort = opts.disableThinking
+    ? "none"
+    : opts.tier === "lite"
+    ? "low"
+    : "high";
+
+  const model = accessOpenRouterModel();
+  const plugins = autoRouterPluginsForModel(
+    model,
+    accessOpenRouterAutoCostTier(),
+  );
+
+  const cachedCall = makeCache("openrouterTypedCompletion-v1")(
+    (req: OpenRouterResponseRequest) => openrouterResponseInjection.access(req),
+  );
+
+  const systemInstructions = systemTexts.join("\n\n").trim();
+
+  const response = await cachedCall({
+    model,
+    ...(systemInstructions ? { instructions: systemInstructions } : {}),
+    input,
+    store: false,
+    ...(empty(plugins) ? {} : { plugins }),
+    reasoning: { effort },
+    ...(opts.maxOutputTokens
+      ? { max_output_tokens: Math.max(16, opts.maxOutputTokens) }
+      : {}),
+    text: {
+      format: {
+        type: "json_schema",
+        name: "response",
+        schema,
+      },
+    },
+    stream: false,
+  });
+
+  const text = extractResponseText(response).trim();
+  if (!text) {
+    throw new Error(emptyOpenRouterCompletionMessage);
+  }
+  return validateAgainstSchema(zodType, JSON.parse(text));
+};

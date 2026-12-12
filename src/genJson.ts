@@ -8,6 +8,7 @@ import { geminiGenJsonFromConvo } from "./gemini.ts";
 import { kimiGenJsonFromConvo } from "./kimiJson.ts";
 import { metaGenJsonFromConvo } from "./metaJson.ts";
 import { openAiGenJsonFromConvo, structuredMsgs } from "./openai.ts";
+import { openrouterGenJsonFromConvo } from "./openrouterJson.ts";
 import {
   invalidGenJsonMessage,
   isGeminiBlockedError,
@@ -53,6 +54,12 @@ export const genJsonFromConvo = async <T extends ZodType>(
     return validateAgainstSchema(
       zodType,
       await deepseekGenJsonFromConvo(opts, messages, zodType, attachments),
+    );
+  }
+  if (provider === "openrouter") {
+    return validateAgainstSchema(
+      zodType,
+      await openrouterGenJsonFromConvo(opts, messages, zodType, attachments),
     );
   }
   const result = await routeGeminiWithKimiBlockedFallback(

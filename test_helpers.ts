@@ -10,6 +10,7 @@ import {
   injectKimiToken,
   injectMetaToken,
   injectOpenAiToken,
+  injectOpenRouterToken,
   overrideIdGenerator,
   overrideTime,
   runAgent,
@@ -152,6 +153,12 @@ const injectOptionalDeepSeekToken: Injector = optionalDeepSeekToken
   ? injectDeepSeekToken(optionalDeepSeekToken)
   : ((f) => f) as Injector;
 
+const optionalOpenRouterToken = Deno.env.get("OPENROUTER_API_KEY");
+
+const injectOptionalOpenRouterToken: Injector = optionalOpenRouterToken
+  ? injectOpenRouterToken(optionalOpenRouterToken)
+  : ((f) => f) as Injector;
+
 export const injectSecrets = pipe(
   flushRmmbr,
   injectDeterministic,
@@ -168,6 +175,7 @@ export const injectSecrets = pipe(
   injectAnthropicToken(requireEnv("ANTHROPIC_API_KEY")),
   injectOptionalMetaToken,
   injectOptionalDeepSeekToken,
+  injectOptionalOpenRouterToken,
 );
 
 export const agentDeps = (inMemoryHistory: HistoryEvent[]): Injector =>
@@ -188,6 +196,7 @@ export const runWithProvider = (
     | "anthropic"
     | "meta"
     | "deepseek"
+    | "openrouter"
     | undefined,
 ) =>
 async (spec: AgentSpec): Promise<void> => {
@@ -195,7 +204,7 @@ async (spec: AgentSpec): Promise<void> => {
   await waitAllPreModelDecisions();
 };
 
-// Run the same test with all providers (Google, Moonshot, Anthropic, Meta, DeepSeek).
+// Run the same test with all providers (Google, Moonshot, Anthropic, Meta, DeepSeek, OpenRouter).
 // Set geminiOnly=true for tests that use Gemini-specific features/mock data
 export const runForAllProviders = (
   testName: string,
@@ -217,10 +226,11 @@ export const runForAllProviders = (
     normalizedProvider !== "moonshot" &&
     normalizedProvider !== "anthropic" &&
     normalizedProvider !== "meta" &&
-    normalizedProvider !== "deepseek"
+    normalizedProvider !== "deepseek" &&
+    normalizedProvider !== "openrouter"
   ) {
     throw new Error(
-      `Invalid TEST_PROVIDER: ${requestedProvider}. Expected one of: google, moonshot, anthropic, meta, deepseek, gemini.`,
+      `Invalid TEST_PROVIDER: ${requestedProvider}. Expected one of: google, moonshot, anthropic, meta, deepseek, openrouter, gemini.`,
     );
   }
 
@@ -228,6 +238,7 @@ export const runForAllProviders = (
   if (normalizedProvider === "anthropic" && geminiOnly) return;
   if (normalizedProvider === "meta" && geminiOnly) return;
   if (normalizedProvider === "deepseek" && geminiOnly) return;
+  if (normalizedProvider === "openrouter" && geminiOnly) return;
 
   const runWithSelectedProvider = normalizedProvider === "google"
     ? runWithProvider(undefined)

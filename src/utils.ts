@@ -7,7 +7,13 @@ export type ModelTier = "lite" | "flash" | "pro";
 export type ModelOpts = {
   tier?: ModelTier;
   maxOutputTokens?: number;
-  provider?: "google" | "openai" | "gemini" | "meta" | "deepseek";
+  provider?:
+    | "google"
+    | "openai"
+    | "gemini"
+    | "meta"
+    | "deepseek"
+    | "openrouter";
   disableThinking?: boolean;
   disableDecisionRouting?: boolean;
   enablePromptCache?: boolean;
