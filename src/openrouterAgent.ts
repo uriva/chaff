@@ -1,5 +1,5 @@
 import type { ThinkingLevel } from "@google/genai";
-import { conditionalRetry, empty, map, sum } from "gamla";
+import { conditionalRetry, empty, map, nonempty, sum } from "gamla";
 import type { ZodType } from "zod/v4";
 import {
   accessMetadataStore,
@@ -13,6 +13,7 @@ import {
   getStreamChunk,
   getStreamThinkingChunk,
   type HistoryEvent,
+  type MediaAttachment,
   type MessageId,
   noResponseTag,
   ownThoughtTurnWithMetadata,
@@ -25,6 +26,7 @@ import {
 import { isCompactedSummaryText } from "./compaction.ts";
 import { zodToGeminiParameters } from "./gemini.ts";
 import { reportTokenUsage, type TokenUsage } from "./geminiAgent.ts";
+import { inspectMediaUrlToolName } from "./inspectMediaTool.ts";
 import {
   appendInternalSentTimestamp,
   emptyToolOutputPlaceholder,
@@ -117,6 +119,76 @@ const isTokenLimitExceeded = (error: Error): boolean => {
     msg.includes("token count exceeds")
   );
 };
+
+const isMediaProcessingError = (error: Error): boolean => {
+  const status = "status" in error
+    ? (error as { status?: number }).status
+    : undefined;
+  if (status !== undefined && status !== 400 && status !== 422) return false;
+  const msg = error.message.toLowerCase();
+  return (
+    msg.includes("image") ||
+    msg.includes("media") ||
+    msg.includes("audio") ||
+    msg.includes("video") ||
+    msg.includes("pdf") ||
+    msg.includes("input_file") ||
+    msg.includes("input_audio") ||
+    msg.includes("input_video") ||
+    msg.includes("multimodal") ||
+    msg.includes("modality")
+  ) && (
+    msg.includes("invalid") ||
+    msg.includes("unsupported") ||
+    msg.includes("corrupt") ||
+    msg.includes("decode") ||
+    msg.includes("malformed") ||
+    msg.includes("could not") ||
+    msg.includes("failed") ||
+    msg.includes("unable") ||
+    msg.includes("not support") ||
+    msg.includes("cannot") ||
+    msg.includes("too large")
+  );
+};
+
+const getCorruptedMediaText = (attachments: MediaAttachment[]): string =>
+  !empty(attachments)
+    ? ` <media file corrupted or unsupported: ${
+      attachments.map((a) => a.caption || a.mimeType).join(", ")
+    }>`
+    : "";
+
+const stripAttachmentsFromEvents = (
+  events: OpenRouterHistoryEvent[],
+  keepEventIndex?: number,
+): OpenRouterHistoryEvent[] =>
+  events.map((event, idx) => {
+    if (
+      idx === keepEventIndex ||
+      !("attachments" in event) ||
+      !event.attachments ||
+      empty(event.attachments)
+    ) {
+      return event;
+    }
+    const placeholder = getCorruptedMediaText(event.attachments);
+    if ("text" in event) {
+      return {
+        ...event,
+        text: `${event.text}${placeholder}`,
+        attachments: undefined,
+      };
+    }
+    if ("result" in event) {
+      return {
+        ...event,
+        result: `${event.result}${placeholder}`,
+        attachments: undefined,
+      };
+    }
+    return event;
+  });
 
 const dropOldestHalf = <T extends { type: string }>(events: T[]): T[] => {
   if (events.length <= 2) return events;
@@ -217,6 +289,40 @@ type TaggedOpenRouterItem = {
   toolResultMedia?: OpenRouterInputContentPart[];
 };
 
+const isInspectMediaToolResult = (
+  eventById: (id: MessageId) => OpenRouterHistoryEvent | undefined,
+  event: Extract<OpenRouterHistoryEvent, { type: "tool_result" }>,
+): boolean => {
+  const toolCall = event.toolCallId ? eventById(event.toolCallId) : undefined;
+  return toolCall?.type === "tool_call" &&
+    toolCall.name === inspectMediaUrlToolName;
+};
+
+const isRenderableToolAttachment =
+  (isInspectMedia: boolean) => (att: MediaAttachment): boolean =>
+    att.kind === "inline" ||
+    (att.kind === "file" && (isInspectMedia || Boolean(att.renderInline)));
+
+const isExternalToolAttachment =
+  (isInspectMedia: boolean) =>
+  (att: MediaAttachment): att is Extract<MediaAttachment, { kind: "file" }> =>
+    att.kind === "file" && !isRenderableToolAttachment(isInspectMedia)(att);
+
+const toolResultExternalMediaText = (
+  isInspectMedia: boolean,
+  attachments?: MediaAttachment[],
+): string => {
+  const external = (attachments ?? []).filter(
+    isExternalToolAttachment(isInspectMedia),
+  );
+  return empty(external)
+    ? ""
+    : `\nTool returned media URLs. If you need to inspect them visually, call ${inspectMediaUrlToolName}:\n${
+      external.map((att) => `- ${att.caption ?? att.mimeType}: ${att.fileUri}`)
+        .join("\n")
+    }`;
+};
+
 const historyEventToItems = (
   eventById: (id: string) => OpenRouterHistoryEvent | undefined,
   timezoneIANA: string,
@@ -291,13 +397,24 @@ async (e: OpenRouterHistoryEvent): Promise<TaggedOpenRouterItem[]> => {
   }
 
   if (e.type === "tool_result") {
-    const mediaParts = await attachmentsToOpenRouterParts(e.attachments);
+    const isInspectMedia = isInspectMediaToolResult(eventById, e);
+    const renderableAttachments = (e.attachments ?? []).filter(
+      isRenderableToolAttachment(isInspectMedia),
+    );
+    const mediaParts = await attachmentsToOpenRouterParts(
+      renderableAttachments,
+    );
+    const externalMediaNote = toolResultExternalMediaText(
+      isInspectMedia,
+      e.attachments,
+    );
+    const rawOutput = `${e.result}${externalMediaNote}`;
     return [{
       item: {
         type: "function_call_output",
         call_id: normalizeOpenRouterCallId(e.toolCallId || e.id),
         output: stampText(
-          e.result.trim() ? e.result : emptyToolOutputPlaceholder,
+          rawOutput.trim() ? rawOutput : emptyToolOutputPlaceholder,
         ),
       },
       ...(empty(mediaParts) ? {} : { toolResultMedia: mediaParts }),
@@ -520,9 +637,10 @@ const injectValidReasoningItems = (
         type: "reasoning",
         ...(r.id ? { id: r.id } : {}),
         ...(r.content && !empty(r.content) ? { content: r.content } : {}),
-        ...(r.summary && !empty(r.summary) ? { summary: r.summary } : {}),
         ...(r.encrypted_content
-          ? { encrypted_content: r.encrypted_content }
+          ? { summary: r.summary ?? [], encrypted_content: r.encrypted_content }
+          : r.summary && !empty(r.summary)
+          ? { summary: r.summary }
           : {}),
       }));
     return [...reasoningItems, entry.item];
@@ -718,8 +836,11 @@ const parseOpenRouterOutputItems = (
       type: "reasoning" as const,
       ...(item.id ? { id: item.id } : {}),
       ...(empty(content) ? {} : { content }),
-      ...(empty(summary) ? {} : { summary }),
-      ...(hasEncrypted ? { encrypted_content: item.encrypted_content } : {}),
+      ...(hasEncrypted
+        ? { summary, encrypted_content: item.encrypted_content }
+        : empty(summary)
+        ? {}
+        : { summary }),
     }];
   });
 
@@ -949,6 +1070,11 @@ const callOpenRouter = async (
   }
 };
 
+const mediaEventIndices = (events: OpenRouterHistoryEvent[]): number[] =>
+  events.flatMap((e, i) =>
+    "attachments" in e && nonempty(e.attachments ?? []) ? [i] : []
+  );
+
 const callOpenRouterWithFixHistory = (
   eventsToRequest: BuildOpenRouterReqFn,
   disableStreaming?: boolean,
@@ -961,6 +1087,33 @@ async (events: OpenRouterHistoryEvent[]): Promise<ParsedOpenRouterResponse> => {
     );
   } catch (error) {
     const err = normalizeError(error);
+    const mediaIndices = mediaEventIndices(events);
+    if (isMediaProcessingError(err) && nonempty(mediaIndices)) {
+      if (mediaIndices.length > 1) {
+        const newestIdx = mediaIndices[mediaIndices.length - 1];
+        console.warn(
+          "OpenRouter media error: stripping older media attachments while preserving newest media event.",
+        );
+        try {
+          return await callOpenRouter(
+            await eventsToRequest(
+              stripAttachmentsFromEvents(events, newestIdx),
+            ),
+            disableStreaming,
+          );
+        } catch (retryErr) {
+          const normRetryErr = normalizeError(retryErr);
+          if (!isMediaProcessingError(normRetryErr)) throw normRetryErr;
+        }
+      }
+      console.warn(
+        "OpenRouter media error: stripping all media attachments and retrying.",
+      );
+      return await callOpenRouter(
+        await eventsToRequest(stripAttachmentsFromEvents(events)),
+        disableStreaming,
+      );
+    }
     if (isTokenLimitExceeded(err)) {
       const totalTokens = sum(await map(estimateTokens)(events));
       console.warn(

@@ -16,6 +16,7 @@ export const openrouterModelVersion = "openrouter/auto";
 export const openrouterDefaultBaseUrl = "https://openrouter.ai/api/v1";
 export const emptyOpenRouterCompletionMessage =
   "OpenRouter returned an empty completion";
+export const maxOpenRouterMediaBytes = 20 * 1024 * 1024;
 
 export type OpenRouterAutoCostTier = "low" | "medium" | "high";
 
@@ -52,9 +53,22 @@ export type OpenRouterReasoningItem = {
   encrypted_content?: string | null;
 };
 
+export type OpenRouterAudioFormat = "wav" | "mp3";
+
 export type OpenRouterInputContentPart =
   | { type: "input_text"; text: string }
-  | { type: "input_image"; image_url: string };
+  | { type: "input_image"; image_url: string }
+  | {
+    type: "input_file";
+    filename?: string;
+    file_data?: string;
+    file_url?: string;
+  }
+  | {
+    type: "input_audio";
+    input_audio: { data: string; format: OpenRouterAudioFormat };
+  }
+  | { type: "input_video"; video_url: string };
 
 export type OpenRouterOutputTextPart = {
   type: "output_text";
@@ -303,25 +317,107 @@ const supportedImageMimeTypes = new Set([
   "image/webp",
 ]);
 
+const audioMimeToOpenRouterFormat = (
+  normalizedMime: string,
+): OpenRouterAudioFormat | undefined => {
+  if (
+    normalizedMime === "audio/wav" ||
+    normalizedMime === "audio/x-wav" ||
+    normalizedMime === "audio/wave"
+  ) {
+    return "wav";
+  }
+  if (normalizedMime === "audio/mpeg" || normalizedMime === "audio/mp3") {
+    return "mp3";
+  }
+  return undefined;
+};
+
+const canonicalVideoMimeType = (normalizedMime: string): string | undefined => {
+  if (
+    normalizedMime === "video/mp4" ||
+    normalizedMime === "video/mpeg" ||
+    normalizedMime === "video/mov" ||
+    normalizedMime === "video/webm"
+  ) {
+    return normalizedMime;
+  }
+  if (normalizedMime === "video/quicktime") return "video/mov";
+  return undefined;
+};
+
 const normalizeMimeType = (mimeType: string): string =>
   mimeType.split(";")[0].trim().toLowerCase();
 
+const isYouTubeUrl = (url: string): boolean => {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" && (
+      parsed.hostname === "youtu.be" ||
+      parsed.hostname === "youtube.com" ||
+      parsed.hostname.endsWith(".youtube.com")
+    );
+  } catch {
+    return false;
+  }
+};
+
+const isPublicHttpsUrl = (url: string): boolean => {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" &&
+      parsed.hostname !== "localhost" &&
+      parsed.hostname !== "127.0.0.1";
+  } catch {
+    return false;
+  }
+};
+
+const captionParts = (caption?: string): OpenRouterInputContentPart[] =>
+  caption?.trim()
+    ? [{ type: "input_text", text: `[Attachment caption: ${caption.trim()}]` }]
+    : [];
+
+const pdfFilename = (caption?: string): string => {
+  const trimmed = caption?.trim();
+  if (!trimmed) return "document.pdf";
+  return trimmed.toLowerCase().endsWith(".pdf") ? trimmed : "document.pdf";
+};
+
+type FetchAttachmentResult =
+  | { kind: "ok"; base64: string }
+  | { kind: "oversized" }
+  | { kind: "error" };
+
 const fetchFileAttachmentBase64 = async (
   attachment: MediaAttachment,
-): Promise<string | null> => {
-  if (attachment.kind !== "file" || !attachment.fileUri) return null;
+): Promise<FetchAttachmentResult> => {
+  if (attachment.kind !== "file" || !attachment.fileUri) {
+    return { kind: "error" };
+  }
   try {
     const response = await fetch(attachment.fileUri);
     if (!response.ok) {
       console.error(`Failed to fetch attachment: ${response.status}`);
       await response.body?.cancel();
-      return null;
+      return { kind: "error" };
+    }
+    const contentLengthHeader = response.headers.get("content-length");
+    if (
+      contentLengthHeader &&
+      Number(contentLengthHeader) > maxOpenRouterMediaBytes
+    ) {
+      await response.body?.cancel();
+      return { kind: "oversized" };
     }
     const arrayBuffer = await response.arrayBuffer();
-    return encodeBase64(new Uint8Array(arrayBuffer));
+    if (arrayBuffer.byteLength > maxOpenRouterMediaBytes) {
+      return { kind: "oversized" };
+    }
+    return { kind: "ok", base64: encodeBase64(new Uint8Array(arrayBuffer)) };
   } catch (e) {
     console.error("Error fetching file attachment:", e);
-    return null;
+    return { kind: "error" };
   }
 };
 
@@ -342,55 +438,132 @@ const decodeTextAttachment = (
   };
 };
 
-const base64AttachmentToOpenRouterPart = (
+const base64AttachmentToOpenRouterParts = (
   mimeType: string,
   base64: string,
   caption?: string,
-): OpenRouterInputContentPart => {
+): OpenRouterInputContentPart[] => {
   const normalized = normalizeMimeType(mimeType);
   if (supportedImageMimeTypes.has(normalized)) {
     const canonicalMime = normalized === "image/jpg"
       ? "image/jpeg"
       : normalized;
-    return {
-      type: "input_image",
-      image_url: `data:${canonicalMime};base64,${base64}`,
-    };
+    return [
+      ...captionParts(caption),
+      {
+        type: "input_image",
+        image_url: `data:${canonicalMime};base64,${base64}`,
+      },
+    ];
+  }
+  if (normalized === "application/pdf") {
+    return [
+      ...captionParts(caption),
+      {
+        type: "input_file",
+        filename: pdfFilename(caption),
+        file_data: `data:application/pdf;base64,${base64}`,
+      },
+    ];
+  }
+  const audioFormat = audioMimeToOpenRouterFormat(normalized);
+  if (audioFormat) {
+    return [
+      ...captionParts(caption),
+      {
+        type: "input_audio",
+        input_audio: { data: base64, format: audioFormat },
+      },
+    ];
+  }
+  const videoMime = canonicalVideoMimeType(normalized);
+  if (videoMime) {
+    return [
+      ...captionParts(caption),
+      {
+        type: "input_video",
+        video_url: `data:${videoMime};base64,${base64}`,
+      },
+    ];
   }
   if (isTextLikeGeminiMimeType(normalized)) {
-    return decodeTextAttachment(base64, normalized, caption);
+    return [decodeTextAttachment(base64, normalized, caption)];
   }
-  return {
+  return [{
     type: "input_text",
     text: `[Attachment: ${caption || mimeType}]`,
-  };
+  }];
 };
 
-const singleAttachmentToOpenRouterPart = async (
+const fallbackUrlAttachmentToOpenRouterParts = (
+  att: Extract<MediaAttachment, { kind: "file" }>,
+  oversized: boolean,
+): OpenRouterInputContentPart[] => {
+  const normalized = normalizeMimeType(att.mimeType);
+  if (isPublicHttpsUrl(att.fileUri)) {
+    if (supportedImageMimeTypes.has(normalized)) {
+      return [
+        ...captionParts(att.caption),
+        { type: "input_image", image_url: att.fileUri },
+      ];
+    }
+    if (normalized === "application/pdf") {
+      return [
+        ...captionParts(att.caption),
+        {
+          type: "input_file",
+          filename: pdfFilename(att.caption),
+          file_url: att.fileUri,
+        },
+      ];
+    }
+  }
+  return [{
+    type: "input_text",
+    text: oversized
+      ? `[Attachment too large to inline: ${att.caption || att.mimeType}]`
+      : `[File: ${att.caption || att.fileUri}]`,
+  }];
+};
+
+const singleAttachmentToOpenRouterParts = async (
   att: MediaAttachment,
-): Promise<OpenRouterInputContentPart> => {
+): Promise<OpenRouterInputContentPart[]> => {
   if (att.kind === "inline") {
-    return base64AttachmentToOpenRouterPart(
+    return base64AttachmentToOpenRouterParts(
       att.mimeType,
       att.dataBase64,
       att.caption,
     );
   }
-  const base64 = await fetchFileAttachmentBase64(att);
-  if (base64) {
-    return base64AttachmentToOpenRouterPart(att.mimeType, base64, att.caption);
+  const normalized = normalizeMimeType(att.mimeType);
+  if (normalized.startsWith("video/") && isYouTubeUrl(att.fileUri)) {
+    return [
+      ...captionParts(att.caption),
+      { type: "input_video", video_url: att.fileUri },
+    ];
   }
-  return {
-    type: "input_text",
-    text: `[File: ${att.caption || att.fileUri}]`,
-  };
+  const fetched = await fetchFileAttachmentBase64(att);
+  if (fetched.kind === "ok") {
+    return base64AttachmentToOpenRouterParts(
+      att.mimeType,
+      fetched.base64,
+      att.caption,
+    );
+  }
+  return fallbackUrlAttachmentToOpenRouterParts(
+    att,
+    fetched.kind === "oversized",
+  );
 };
 
 export const attachmentsToOpenRouterParts = async (
   attachments?: MediaAttachment[],
 ): Promise<OpenRouterInputContentPart[]> => {
   if (!attachments || empty(attachments)) return [];
-  return await Promise.all(attachments.map(singleAttachmentToOpenRouterPart));
+  return (await Promise.all(
+    attachments.map(singleAttachmentToOpenRouterParts),
+  )).flat();
 };
 
 const messageContentToText = (

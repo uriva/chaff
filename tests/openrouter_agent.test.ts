@@ -16,6 +16,7 @@ import {
   injectOpenRouterToken,
   injectOutputEvent,
   injectTokenUsage,
+  inspectMediaUrlToolName,
   noResponseTag,
   openrouterModelVersion,
   ownThoughtTurnWithMetadata,
@@ -509,4 +510,287 @@ Deno.test("hasOpenRouterToken reflects injected OpenRouter token", async () => {
     Promise.resolve(hasOpenRouterToken())
   )();
   assertEquals(injected, true);
+});
+
+Deno.test("buildOpenRouterReq encodes image captions, PDFs, wav/mp3 audio, video, YouTube URLs, and degrades unsupported audio", async () => {
+  const events: HistoryEvent[] = [
+    participantUtteranceTurn({
+      name: "Alice",
+      text: "Check all attachments",
+      attachments: [
+        {
+          kind: "inline",
+          mimeType: "image/png",
+          dataBase64: "iVBORw==",
+          caption: "Receipt photo",
+        },
+        {
+          kind: "inline",
+          mimeType: "application/pdf",
+          dataBase64: "JVBERi0=",
+          caption: "invoice.pdf",
+        },
+        {
+          kind: "inline",
+          mimeType: "audio/wav",
+          dataBase64: "UklGRg==",
+          caption: "Voice clip",
+        },
+        {
+          kind: "inline",
+          mimeType: "audio/mpeg",
+          dataBase64: "SUQz",
+        },
+        {
+          kind: "inline",
+          mimeType: "audio/ogg",
+          dataBase64: "T2dnUw==",
+          caption: "ogg voice note",
+        },
+        {
+          kind: "inline",
+          mimeType: "video/quicktime",
+          dataBase64: "AAAA",
+        },
+        {
+          kind: "file",
+          mimeType: "video/mp4",
+          fileUri: "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+          caption: "Zoo clip",
+        },
+      ],
+    }),
+  ];
+
+  const req = await buildOpenRouterReq(
+    "You are helpful.",
+    [],
+    undefined,
+    "UTC",
+    undefined,
+  )(events);
+
+  const userMsg = req.input[0];
+  assert(userMsg.type === "message" && userMsg.role === "user");
+  const parts = userMsg.content;
+
+  assert(
+    parts.some((p) =>
+      p.type === "input_text" &&
+      p.text === "[Attachment caption: Receipt photo]"
+    ),
+  );
+  assert(
+    parts.some((p) =>
+      p.type === "input_image" &&
+      p.image_url === "data:image/png;base64,iVBORw=="
+    ),
+  );
+  assert(
+    parts.some((p) =>
+      p.type === "input_file" &&
+      p.filename === "invoice.pdf" &&
+      p.file_data === "data:application/pdf;base64,JVBERi0="
+    ),
+  );
+  assert(
+    parts.some((p) =>
+      p.type === "input_audio" &&
+      p.input_audio.format === "wav" &&
+      p.input_audio.data === "UklGRg=="
+    ),
+  );
+  assert(
+    parts.some((p) =>
+      p.type === "input_audio" &&
+      p.input_audio.format === "mp3" &&
+      p.input_audio.data === "SUQz"
+    ),
+  );
+  assert(
+    parts.some((p) =>
+      p.type === "input_text" &&
+      p.text === "[Attachment: ogg voice note]"
+    ),
+  );
+  assert(
+    parts.some((p) =>
+      p.type === "input_video" &&
+      p.video_url === "data:video/mov;base64,AAAA"
+    ),
+  );
+  assert(
+    parts.some((p) =>
+      p.type === "input_video" &&
+      p.video_url === "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+    ),
+  );
+});
+
+Deno.test("buildOpenRouterReq only renders inline/renderInline/inspect_media_url tool attachments and hints external URLs", async () => {
+  const events: HistoryEvent[] = [
+    participantUtteranceTurn({ name: "User", text: "Fetch files" }),
+    toolUseTurn({ name: "list_files", args: {}, id: "call_list" }),
+    toolResultTurn({
+      toolCallId: "call_list",
+      result: "Found 2 files",
+      attachments: [
+        {
+          kind: "inline",
+          mimeType: "image/jpeg",
+          dataBase64: "AQID",
+        },
+        {
+          kind: "file",
+          mimeType: "image/png",
+          fileUri: "https://example.com/chart.png",
+          caption: "Chart image",
+        },
+      ],
+    }),
+  ];
+
+  const req = await buildOpenRouterReq(
+    "You are helpful.",
+    [],
+    undefined,
+    "UTC",
+    undefined,
+  )(events);
+
+  const outputItem = req.input.find((i) => i.type === "function_call_output");
+  assert(outputItem && outputItem.type === "function_call_output");
+  assert(outputItem.output.includes(inspectMediaUrlToolName));
+  assert(outputItem.output.includes("https://example.com/chart.png"));
+
+  const mediaMsg = req.input.find(
+    (i) =>
+      i.type === "message" &&
+      i.role === "user" &&
+      i.content.some((p) => p.type === "input_image"),
+  );
+  assert(mediaMsg && mediaMsg.type === "message");
+  const images = mediaMsg.content.filter((p) => p.type === "input_image");
+  assertEquals(images, [{
+    type: "input_image",
+    image_url: "data:image/jpeg;base64,AQID",
+  }]);
+});
+
+Deno.test("buildOpenRouterReq preserves summary array when replaying encrypted_content-only reasoning items", async () => {
+  const events: HistoryEvent[] = [
+    participantUtteranceTurn({ name: "User", text: "Hi" }),
+    toolUseTurnWithMetadata(
+      { name: "ping", args: {}, id: "call_enc_1" },
+      {
+        type: "openrouter",
+        responseId: "resp_enc_1",
+        reasoningItems: [{
+          type: "reasoning",
+          id: "rs_enc_1",
+          encrypted_content: "gAAAAABencrypted",
+        }],
+      },
+    ),
+    toolResultTurn({ toolCallId: "call_enc_1", result: "pong" }),
+  ];
+
+  const req = await buildOpenRouterReq(
+    "You are helpful.",
+    [],
+    undefined,
+    "UTC",
+    undefined,
+  )(events);
+
+  const reasoning = req.input.find((i) => i.type === "reasoning");
+  assertEquals(reasoning, {
+    type: "reasoning",
+    id: "rs_enc_1",
+    summary: [],
+    encrypted_content: "gAAAAABencrypted",
+  });
+});
+
+Deno.test("openrouterAgentCaller recovers from media processing errors by stripping older media first then all media", async () => {
+  const events: HistoryEvent[] = [
+    participantUtteranceTurn({
+      name: "User",
+      text: "Old photo",
+      attachments: [{
+        kind: "inline",
+        mimeType: "image/jpeg",
+        dataBase64: "AA==",
+      }],
+    }),
+    ownUtteranceTurn("Got it"),
+    participantUtteranceTurn({
+      name: "User",
+      text: "New broken photo",
+      attachments: [
+        {
+          kind: "inline",
+          mimeType: "image/webp",
+          dataBase64: "bm90YW5pbWFnZQ==",
+          caption: "broken.webp",
+        },
+      ],
+    }),
+  ];
+
+  const seenRequests: OpenRouterResponseRequest[] = [];
+  const caller = openrouterAgentCaller({
+    provider: "openrouter",
+    prompt: "Be helpful.",
+    tools: [],
+    maxIterations: 1,
+    timezoneIANA: "UTC",
+    disableStreaming: true,
+  });
+
+  const out = await pipe(
+    injectMetadataStore(noopMetadataStore),
+    injectOpenRouterResponse((req): Promise<OpenRouterResponseObject> => {
+      seenRequests.push(req);
+      const hasAnyImage = req.input.some(
+        (i) =>
+          i.type === "message" &&
+          i.role === "user" &&
+          i.content.some((p) => p.type === "input_image"),
+      );
+      if (hasAnyImage) {
+        const err = new Error("Invalid image data: could not decode image");
+        Object.assign(err, { status: 400 });
+        return Promise.reject(err);
+      }
+      return Promise.resolve({
+        id: "gen-recovered",
+        model: "openai/gpt-6-luna",
+        status: "completed",
+        output: [{
+          type: "message",
+          role: "assistant",
+          content: [{
+            type: "output_text",
+            text: "Please resend the image in PNG or JPEG format.",
+          }],
+        }],
+      });
+    }),
+  )(() => caller(events))();
+
+  // Attempt 1: 2 images -> fails; Attempt 2: 1 image (newest kept) -> fails; Attempt 3: 0 images -> succeeds
+  assertEquals(seenRequests.length, 3);
+  const countImages = (req: OpenRouterResponseRequest) =>
+    req.input.reduce(
+      (n, item) =>
+        item.type === "message" && item.role === "user"
+          ? n + item.content.filter((p) => p.type === "input_image").length
+          : n,
+      0,
+    );
+  assertEquals(seenRequests.map(countImages), [2, 1, 0]);
+  assertEquals(out.length, 1);
+  assert(out[0].type === "own_utterance");
+  assert(out[0].text.includes("resend"));
 });
