@@ -5,6 +5,7 @@ import { z } from "zod/v4";
 import {
   injectAnthropicToken,
   injectCacher,
+  injectDeepSeekToken,
   injectGeminiToken,
   injectKimiToken,
   injectMetaToken,
@@ -145,6 +146,12 @@ const injectOptionalMetaToken: Injector = optionalMetaToken
   ? injectMetaToken(optionalMetaToken)
   : ((f) => f) as Injector;
 
+const optionalDeepSeekToken = Deno.env.get("DEEPSEEK_API_KEY");
+
+const injectOptionalDeepSeekToken: Injector = optionalDeepSeekToken
+  ? injectDeepSeekToken(optionalDeepSeekToken)
+  : ((f) => f) as Injector;
+
 export const injectSecrets = pipe(
   flushRmmbr,
   injectDeterministic,
@@ -160,6 +167,7 @@ export const injectSecrets = pipe(
   injectKimiToken(requireEnv("KIMI_API_KEY")),
   injectAnthropicToken(requireEnv("ANTHROPIC_API_KEY")),
   injectOptionalMetaToken,
+  injectOptionalDeepSeekToken,
 );
 
 export const agentDeps = (inMemoryHistory: HistoryEvent[]): Injector =>
@@ -173,14 +181,21 @@ export const agentDeps = (inMemoryHistory: HistoryEvent[]): Injector =>
 
 // Run agent with a specific provider. Caching (via injectSecrets) applies
 // regardless of which path is used; the wrapper reads provider from spec.
-export const runWithProvider =
-  (provider: "google" | "moonshot" | "anthropic" | "meta" | undefined) =>
-  async (spec: AgentSpec): Promise<void> => {
-    await runAgent({ ...spec, provider });
-    await waitAllPreModelDecisions();
-  };
+export const runWithProvider = (
+  provider:
+    | "google"
+    | "moonshot"
+    | "anthropic"
+    | "meta"
+    | "deepseek"
+    | undefined,
+) =>
+async (spec: AgentSpec): Promise<void> => {
+  await runAgent({ ...spec, provider });
+  await waitAllPreModelDecisions();
+};
 
-// Run the same test with all providers (Google, Moonshot, Anthropic, Meta).
+// Run the same test with all providers (Google, Moonshot, Anthropic, Meta, DeepSeek).
 // Set geminiOnly=true for tests that use Gemini-specific features/mock data
 export const runForAllProviders = (
   testName: string,
@@ -201,16 +216,18 @@ export const runForAllProviders = (
     normalizedProvider !== "google" &&
     normalizedProvider !== "moonshot" &&
     normalizedProvider !== "anthropic" &&
-    normalizedProvider !== "meta"
+    normalizedProvider !== "meta" &&
+    normalizedProvider !== "deepseek"
   ) {
     throw new Error(
-      `Invalid TEST_PROVIDER: ${requestedProvider}. Expected one of: google, moonshot, anthropic, meta, gemini.`,
+      `Invalid TEST_PROVIDER: ${requestedProvider}. Expected one of: google, moonshot, anthropic, meta, deepseek, gemini.`,
     );
   }
 
   if (normalizedProvider === "moonshot" && geminiOnly) return;
   if (normalizedProvider === "anthropic" && geminiOnly) return;
   if (normalizedProvider === "meta" && geminiOnly) return;
+  if (normalizedProvider === "deepseek" && geminiOnly) return;
 
   const runWithSelectedProvider = normalizedProvider === "google"
     ? runWithProvider(undefined)

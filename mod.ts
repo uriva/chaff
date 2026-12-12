@@ -23,6 +23,7 @@ import {
   injectCreateAudioSession,
   runAudioTransportAgent,
 } from "./src/audioTransportAgent.ts";
+import { deepseekAgentCaller } from "./src/deepseekAgent.ts";
 import { geminiAgentCaller, prepareGeminiHistory } from "./src/geminiAgent.ts";
 import { validateZodSchema } from "./src/gemini.ts";
 import { inspectMediaUrlTool } from "./src/inspectMediaTool.ts";
@@ -70,6 +71,7 @@ const providerCaller = (
   if (spec.provider === "moonshot") return widen(kimiAgentCaller(spec));
   if (spec.provider === "anthropic") return widen(anthropicAgentCaller(spec));
   if (spec.provider === "meta") return widen(metaAgentCaller(spec));
+  if (spec.provider === "deepseek") return widen(deepseekAgentCaller(spec));
   const geminiCall = widen(geminiAgentCaller(spec));
   return async (events) => {
     const result = await geminiCall(events);
@@ -105,7 +107,8 @@ const prepareHistory =
     if (
       spec.provider === "moonshot" ||
       spec.provider === "anthropic" ||
-      spec.provider === "meta"
+      spec.provider === "meta" ||
+      spec.provider === "deepseek"
     ) {
       return Promise.resolve(events);
     }
@@ -453,6 +456,22 @@ export {
   invalidGenJsonMessage,
 } from "./src/genJson.ts";
 export { injectKimiToken, kimiGenJsonFromConvo } from "./src/kimiJson.ts";
+export {
+  accessDeepSeekModel,
+  deepseekDefaultBaseUrl,
+  deepseekGenJsonFromConvo,
+  deepseekModelVersion,
+  type DeepSeekResponseObject,
+  type DeepSeekResponseRequest,
+  type DeepSeekResponseUsage,
+  type DeepSeekStreamEvent,
+  hasDeepSeekToken,
+  injectDeepSeekBaseUrl,
+  injectDeepSeekModel,
+  injectDeepSeekResponse,
+  injectDeepSeekResponseStream,
+  injectDeepSeekToken,
+} from "./src/deepseekJson.ts";
 export {
   accessMetaModel,
   hasMetaToken,

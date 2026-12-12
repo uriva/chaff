@@ -3,6 +3,7 @@ import { empty } from "gamla";
 import { z, type ZodType } from "zod/v4";
 import type { MediaAttachment } from "./agent.ts";
 import { decide, isDecisionField, isStringField } from "./decisionModel.ts";
+import { deepseekGenJsonFromConvo } from "./deepseekJson.ts";
 import { geminiGenJsonFromConvo } from "./gemini.ts";
 import { kimiGenJsonFromConvo } from "./kimiJson.ts";
 import { metaGenJsonFromConvo } from "./metaJson.ts";
@@ -46,6 +47,12 @@ export const genJsonFromConvo = async <T extends ZodType>(
     return validateAgainstSchema(
       zodType,
       await metaGenJsonFromConvo(opts, messages, zodType, attachments),
+    );
+  }
+  if (provider === "deepseek") {
+    return validateAgainstSchema(
+      zodType,
+      await deepseekGenJsonFromConvo(opts, messages, zodType, attachments),
     );
   }
   const result = await routeGeminiWithKimiBlockedFallback(
