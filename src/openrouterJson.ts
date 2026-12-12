@@ -140,6 +140,7 @@ export type OpenRouterFunctionTool = {
   name: string;
   description?: string;
   parameters: Record<string, unknown>;
+  strict?: boolean;
 };
 
 export type OpenRouterResponseRequest = {

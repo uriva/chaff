@@ -102,6 +102,7 @@ Deno.test("buildOpenRouterReq defaults to openrouter/auto, stateless mode, maps 
   assertEquals(defaultReq.tools?.length, 1);
   assertEquals(defaultReq.tools?.[0].type, "function");
   assertEquals(defaultReq.tools?.[0].name, "get_weather");
+  assertEquals(defaultReq.tools?.[0].strict, false);
 
   assertEquals(
     thinkingLevelToOpenRouterEffort(ThinkingLevel.MINIMAL),

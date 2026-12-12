@@ -291,6 +291,7 @@ const actionToOpenRouterTool = (
     string,
     unknown
   >,
+  strict: false,
 });
 
 type TaggedOpenRouterItem = {
