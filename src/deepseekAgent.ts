@@ -510,6 +510,76 @@ const injectValidReasoningItems = (
   });
 };
 
+const placeholderReasoningItem = (): DeepSeekReasoningItem => ({
+  type: "reasoning",
+  content: [{ type: "reasoning_text", text: " " }],
+});
+
+const hasUnreasonedFunctionCallAhead = (
+  tail: DeepSeekInputItem[],
+  startIndex: number,
+): boolean => {
+  const rest = tail.slice(startIndex + 1);
+  const stopIdx = rest.findIndex((item) =>
+    item.type === "reasoning" ||
+    item.type === "function_call_output" ||
+    isUserOrInstructionMessage(item)
+  );
+  const slice = stopIdx === -1 ? rest : rest.slice(0, stopIdx);
+  return slice.some((item) => item.type === "function_call");
+};
+
+const ensureActiveTurnReasoning = (
+  items: DeepSeekInputItem[],
+  thinkingEnabled: boolean,
+): DeepSeekInputItem[] => {
+  if (!thinkingEnabled) return items;
+  const lastUserIdx = items.findLastIndex(isUserOrInstructionMessage);
+  const head = lastUserIdx === -1 ? [] : items.slice(0, lastUserIdx + 1);
+  const tail = lastUserIdx === -1 ? items : items.slice(lastUserIdx + 1);
+
+  type Acc = {
+    result: DeepSeekInputItem[];
+    hasReasoningInTurn: boolean;
+  };
+
+  const fixedTail = tail.reduce<Acc>(
+    ({ result, hasReasoningInTurn }, item, idx) => {
+      if (item.type === "reasoning") {
+        return {
+          result: [...result, item],
+          hasReasoningInTurn: true,
+        };
+      }
+      if (item.type === "function_call") {
+        if (!hasReasoningInTurn) {
+          return {
+            result: [...result, placeholderReasoningItem(), item],
+            hasReasoningInTurn: true,
+          };
+        }
+        return { result: [...result, item], hasReasoningInTurn };
+      }
+      if (item.type === "message" && item.role === "assistant") {
+        if (!hasReasoningInTurn && hasUnreasonedFunctionCallAhead(tail, idx)) {
+          return {
+            result: [...result, placeholderReasoningItem(), item],
+            hasReasoningInTurn: true,
+          };
+        }
+        return { result: [...result, item], hasReasoningInTurn };
+      }
+      return {
+        result: [...result, item],
+        hasReasoningInTurn: false,
+      };
+    },
+    { result: [], hasReasoningInTurn: false },
+  ).result;
+
+  return [...head, ...fixedTail];
+};
+
 const capDeepSeekImages = (
   items: DeepSeekInputItem[],
   maxImages = maxDeepSeekImagesPerRequest,
@@ -596,10 +666,16 @@ async (events: DeepSeekHistoryEvent[]): Promise<DeepSeekResponseRequest> => {
     filteredEvents.map(historyEventToItems(eventById, timezoneIANA)),
   )).flat();
 
+  const effort = thinkingLevelToDeepSeekEffort(thinkingLevel);
+
   const paired = pairFunctionCallsWithOutputs([...contextItems, ...converted]);
   const withCommentary = tagCommentaryBeforeFunctionCalls(paired);
   const withReasoning = injectValidReasoningItems(withCommentary);
-  const cappedInput = capDeepSeekImages(withReasoning);
+  const withActiveReasoning = ensureActiveTurnReasoning(
+    withReasoning,
+    effort !== "none",
+  );
+  const cappedInput = capDeepSeekImages(withActiveReasoning);
 
   const input: DeepSeekInputItem[] = empty(cappedInput)
     ? [{
@@ -614,8 +690,6 @@ async (events: DeepSeekHistoryEvent[]): Promise<DeepSeekResponseRequest> => {
       ? [...tools, ...createSkillTools(skills)]
       : tools,
   );
-
-  const effort = thinkingLevelToDeepSeekEffort(thinkingLevel);
 
   return {
     model: accessDeepSeekModel(),

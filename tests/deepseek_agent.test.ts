@@ -606,3 +606,75 @@ Deno.test("buildDeepSeekReq ignores foreign provider metadata and preserves sequ
     "function_call_output",
   ]);
 });
+
+Deno.test("buildDeepSeekReq attaches placeholder reasoning_text before synthetic or unreasoned tool calls in active thinking turn", async () => {
+  const dsReasoning = {
+    type: "reasoning" as const,
+    id: "rs_real",
+    content: [{ type: "reasoning_text" as const, text: "Real model thought" }],
+  };
+
+  const events: HistoryEvent[] = [
+    participantUtteranceTurn({ name: "Alice", text: "Older turn" }),
+    toolUseTurn({ name: "old_tool", args: {}, id: "auto-clean-old" }),
+    toolResultTurn({ toolCallId: "auto-clean-old", result: "Cleaned old" }),
+    ownUtteranceTurn("Done earlier."),
+    participantUtteranceTurn({ name: "Alice", text: "What is happening?" }),
+    // Synthetic platform tool calls after last user message (no modelMetadata / reasoning)
+    toolUseTurn({
+      name: "clean_active_memory",
+      args: {},
+      id: "auto-clean-active-1",
+    }),
+    toolResultTurn({ toolCallId: "auto-clean-active-1", result: "Cleaned 1" }),
+    toolUseTurn({
+      name: "clean_active_memory",
+      args: {},
+      id: "auto-clean-active-2",
+    }),
+    toolResultTurn({ toolCallId: "auto-clean-active-2", result: "Cleaned 2" }),
+    // Followed by a real model tool call with its own reasoning
+    toolUseTurnWithMetadata(
+      { name: "search", args: { q: "events" }, id: "call_real_1" },
+      {
+        type: "deepseek",
+        responseId: "resp_real_1",
+        reasoningItems: [dsReasoning],
+      },
+    ),
+    toolResultTurn({ toolCallId: "call_real_1", result: "Found 2 events" }),
+  ];
+
+  const req = await buildDeepSeekReq(
+    "You are helpful.",
+    [],
+    undefined,
+    "UTC",
+    undefined,
+    undefined,
+    false,
+    ThinkingLevel.LOW,
+  )(events);
+
+  const lastUserIdx = req.input.findLastIndex(
+    (item) => item.type === "message" && item.role === "user",
+  );
+  const activeTail = req.input.slice(lastUserIdx + 1);
+  assertEquals(activeTail.map((i) => i.type), [
+    "reasoning",
+    "function_call",
+    "function_call_output",
+    "reasoning",
+    "function_call",
+    "function_call_output",
+    "reasoning",
+    "function_call",
+    "function_call_output",
+  ]);
+  // Historical turn before last user message should NOT get synthetic reasoning injected
+  const historicalBeforeUser = req.input.slice(0, lastUserIdx);
+  assert(
+    !historicalBeforeUser.some((i) => i.type === "reasoning"),
+    "Older turns before last user message should not have synthetic reasoning injected",
+  );
+});
