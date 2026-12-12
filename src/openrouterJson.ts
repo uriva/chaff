@@ -21,6 +21,17 @@ export const maxOpenRouterMediaBytes = 20 * 1024 * 1024;
 
 export type OpenRouterAutoCostTier = "low" | "medium" | "high";
 
+export type OpenRouterProviderMaxPrice = {
+  prompt?: number;
+  completion?: number;
+  image?: number;
+  request?: number;
+};
+
+export type OpenRouterProviderPreferences = {
+  max_price?: OpenRouterProviderMaxPrice;
+};
+
 export type OpenRouterAutoRouterPlugin = {
   id: "auto-router" | "auto-beta-router";
   cost_tier?: OpenRouterAutoCostTier;
@@ -137,6 +148,7 @@ export type OpenRouterResponseRequest = {
   input: OpenRouterInputItem[];
   store: false;
   plugins?: OpenRouterAutoRouterPlugin[];
+  provider?: OpenRouterProviderPreferences;
   reasoning?: {
     effort?: OpenRouterReasoningEffort;
   };
@@ -271,6 +283,35 @@ export const injectOpenRouterAutoCostTier = (
 export const accessOpenRouterAutoCostTier = ():
   | OpenRouterAutoCostTier
   | undefined => openrouterAutoCostTierInjection.access();
+
+const openrouterMaxPriceInjection: Injection<
+  () => OpenRouterProviderMaxPrice | undefined
+> = context((): OpenRouterProviderMaxPrice | undefined => undefined);
+
+export const injectOpenRouterMaxPrice = (
+  maxPrice: OpenRouterProviderMaxPrice | undefined,
+): Injector => openrouterMaxPriceInjection.inject(() => maxPrice);
+
+export const accessOpenRouterMaxPrice = ():
+  | OpenRouterProviderMaxPrice
+  | undefined => openrouterMaxPriceInjection.access();
+
+export const openrouterProviderForMaxPrice = (
+  maxPrice?: OpenRouterProviderMaxPrice,
+): OpenRouterProviderPreferences | undefined => {
+  if (!maxPrice) return undefined;
+  const cleaned: OpenRouterProviderMaxPrice = {
+    ...(typeof maxPrice.prompt === "number" ? { prompt: maxPrice.prompt } : {}),
+    ...(typeof maxPrice.completion === "number"
+      ? { completion: maxPrice.completion }
+      : {}),
+    ...(typeof maxPrice.image === "number" ? { image: maxPrice.image } : {}),
+    ...(typeof maxPrice.request === "number"
+      ? { request: maxPrice.request }
+      : {}),
+  };
+  return Object.keys(cleaned).length > 0 ? { max_price: cleaned } : undefined;
+};
 
 export const autoRouterPluginsForModel = (
   model: string,
@@ -807,6 +848,7 @@ export const openrouterGenJsonFromConvo = async <T extends ZodType>(
     model,
     accessOpenRouterAutoCostTier(),
   );
+  const provider = openrouterProviderForMaxPrice(accessOpenRouterMaxPrice());
 
   const cachedCall = makeCache("openrouterTypedCompletion-v1")(
     (req: OpenRouterResponseRequest) => openrouterResponseInjection.access(req),
@@ -820,6 +862,7 @@ export const openrouterGenJsonFromConvo = async <T extends ZodType>(
     input,
     store: false,
     ...(empty(plugins) ? {} : { plugins }),
+    ...(provider ? { provider } : {}),
     reasoning: { effort },
     ...(opts.maxOutputTokens
       ? { max_output_tokens: Math.max(16, opts.maxOutputTokens) }

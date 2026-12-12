@@ -10,6 +10,7 @@ import {
   injectCacher,
   injectMetadataStore,
   injectOpenRouterAutoCostTier,
+  injectOpenRouterMaxPrice,
   injectOpenRouterModel,
   injectOpenRouterResponse,
   injectOpenRouterResponseStream,
@@ -20,6 +21,7 @@ import {
   inspectMediaUrlToolName,
   noResponseTag,
   openrouterModelVersion,
+  openrouterProviderForMaxPrice,
   openrouterSttModelVersion,
   type OpenRouterTranscriptionRequest,
   ownThoughtTurnWithMetadata,
@@ -833,4 +835,125 @@ Deno.test("openrouterAgentCaller recovers from media processing errors by stripp
   assertEquals(out.length, 1);
   assert(out[0].type === "own_utterance");
   assert(out[0].text.includes("resend"));
+});
+
+Deno.test("injectOpenRouterMaxPrice attaches provider.max_price to agent and genJson requests and recovers from 404 unsupported-modality routing errors", async () => {
+  assertEquals(openrouterProviderForMaxPrice(undefined), undefined);
+  assertEquals(openrouterProviderForMaxPrice({}), undefined);
+  assertEquals(
+    openrouterProviderForMaxPrice({ prompt: 0.28, completion: 0.5 }),
+    { max_price: { prompt: 0.28, completion: 0.5 } },
+  );
+
+  const req = await pipe(
+    injectOpenRouterAutoCostTier("low"),
+    injectOpenRouterMaxPrice({ prompt: 0.28, completion: 0.5 }),
+  )(async () =>
+    await buildOpenRouterReq(
+      "You are helpful.",
+      [],
+      undefined,
+      "UTC",
+      undefined,
+    )([participantUtteranceTurn({ name: "User", text: "Hello" })])
+  )();
+  assertEquals(req.plugins, [{ id: "auto-router", cost_tier: "low" }]);
+  assertEquals(req.provider, { max_price: { prompt: 0.28, completion: 0.5 } });
+
+  const capturedJsonReqs: OpenRouterResponseRequest[] = [];
+  const jsonResult = await pipe(
+    injectCacher(memoryCacher({})),
+    injectOpenRouterAutoCostTier("low"),
+    injectOpenRouterMaxPrice({ prompt: 0.28, completion: 0.5 }),
+    injectOpenRouterResponse((r): Promise<OpenRouterResponseObject> => {
+      capturedJsonReqs.push(r);
+      return Promise.resolve({
+        id: "gen-max-price-json",
+        model: "deepseek/deepseek-v4.1-flash-1017",
+        status: "completed",
+        output: [{
+          type: "message",
+          role: "assistant",
+          content: [{
+            type: "output_text",
+            text: JSON.stringify({ sum: 7 }),
+          }],
+        }],
+      });
+    }),
+  )(() =>
+    genJson(
+      { provider: "openrouter", tier: "lite" },
+      "Return the sum.",
+      z.object({ sum: z.number() }),
+    )("3+4")
+  )();
+  assertEquals(jsonResult, { sum: 7 });
+  assertEquals(capturedJsonReqs[0].provider, {
+    max_price: { prompt: 0.28, completion: 0.5 },
+  });
+
+  // 404 from jev-router when a capped model pool lacks video support recovers by stripping the attachment
+  const seenVideoReqs: OpenRouterResponseRequest[] = [];
+  const videoCaller = openrouterAgentCaller({
+    provider: "openrouter",
+    prompt: "Be helpful.",
+    tools: [],
+    maxIterations: 1,
+    timezoneIANA: "UTC",
+    disableStreaming: true,
+  });
+  const videoOut = await pipe(
+    injectMetadataStore(noopMetadataStore),
+    injectOpenRouterMaxPrice({ prompt: 0.28, completion: 0.5 }),
+    injectOpenRouterResponse((r): Promise<OpenRouterResponseObject> => {
+      seenVideoReqs.push(r);
+      const hasVideo = r.input.some(
+        (i) =>
+          i.type === "message" &&
+          i.role === "user" &&
+          i.content.some((p) => p.type === "input_video"),
+      );
+      if (hasVideo) {
+        const err = new Error(
+          "No jev-router pool model has an endpoint allowed by your guardrails or this request's provider preferences",
+        );
+        Object.assign(err, { status: 404 });
+        return Promise.reject(err);
+      }
+      return Promise.resolve({
+        id: "gen-video-fallback",
+        model: "deepseek/deepseek-v4.1-flash-1017",
+        status: "completed",
+        output: [{
+          type: "message",
+          role: "assistant",
+          content: [{
+            type: "output_text",
+            text: "I cannot watch video attachments directly.",
+          }],
+        }],
+      });
+    }),
+  )(() =>
+    videoCaller([
+      participantUtteranceTurn({
+        name: "User",
+        text: "Watch this clip",
+        attachments: [{
+          kind: "inline",
+          mimeType: "video/mp4",
+          dataBase64: "AAAA",
+          caption: "clip.mp4",
+        }],
+      }),
+    ])
+  )();
+  assertEquals(seenVideoReqs.length, 2);
+  assertEquals(seenVideoReqs[0].provider, {
+    max_price: { prompt: 0.28, completion: 0.5 },
+  });
+  assertEquals(videoOut.length, 1);
+  assert(videoOut[0].type === "own_utterance");
+  assert(videoOut[0].text.includes("cannot watch video"));
 });

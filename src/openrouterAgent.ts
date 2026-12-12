@@ -35,6 +35,7 @@ import {
 import { internalThoughtRegex } from "./jsonThought.ts";
 import {
   accessOpenRouterAutoCostTier,
+  accessOpenRouterMaxPrice,
   accessOpenRouterModel,
   accessOpenRouterResponse,
   accessOpenRouterResponseStream,
@@ -42,12 +43,14 @@ import {
   autoRouterPluginsForModel,
   injectOpenRouterAutoCostTier,
   injectOpenRouterBaseUrl,
+  injectOpenRouterMaxPrice,
   injectOpenRouterModel,
   injectOpenRouterToken,
   type OpenRouterAssistantPhase,
   type OpenRouterFunctionTool,
   type OpenRouterInputContentPart,
   type OpenRouterInputItem,
+  openrouterProviderForMaxPrice,
   type OpenRouterReasoningEffort,
   type OpenRouterReasoningItem,
   type OpenRouterResponseError,
@@ -61,6 +64,7 @@ import { isRetryableError, normalizeError } from "./utils.ts";
 export {
   injectOpenRouterAutoCostTier,
   injectOpenRouterBaseUrl,
+  injectOpenRouterMaxPrice,
   injectOpenRouterModel,
   injectOpenRouterToken,
 };
@@ -124,8 +128,15 @@ const isMediaProcessingError = (error: Error): boolean => {
   const status = "status" in error
     ? (error as { status?: number }).status
     : undefined;
-  if (status !== undefined && status !== 400 && status !== 422) return false;
   const msg = error.message.toLowerCase();
+  if (
+    status === 404 &&
+    (msg.includes("no jev-router pool model") ||
+      msg.includes("no endpoints found"))
+  ) {
+    return true;
+  }
+  if (status !== undefined && status !== 400 && status !== 422) return false;
   return (
     msg.includes("image") ||
     msg.includes("media") ||
@@ -761,6 +772,7 @@ async (
     model,
     accessOpenRouterAutoCostTier(),
   );
+  const provider = openrouterProviderForMaxPrice(accessOpenRouterMaxPrice());
 
   return {
     model,
@@ -768,6 +780,7 @@ async (
     input,
     store: false,
     ...(empty(plugins) ? {} : { plugins }),
+    ...(provider ? { provider } : {}),
     ...(effort ? { reasoning: { effort } } : {}),
     ...(allTools.length > 0
       ? { tools: allTools.map(actionToOpenRouterTool) }
