@@ -146,18 +146,21 @@ const isValidReasoningItem = (val: unknown): val is MetaReasoningItem =>
   val.encrypted_content.length > 0 &&
   Array.isArray(val.summary);
 
+const isMetaMetadataRecord = (val: unknown): val is MetaMetadata =>
+  isRecord(val) && val.type === "meta";
+
 const metadataResponseId = (metadata: unknown): string | undefined =>
-  isRecord(metadata) && typeof metadata.responseId === "string"
+  isMetaMetadataRecord(metadata) && typeof metadata.responseId === "string"
     ? metadata.responseId
     : undefined;
 
 const metadataPhase = (metadata: unknown): MetaAssistantPhase | undefined =>
-  isRecord(metadata) && metadata.phase === "commentary"
+  isMetaMetadataRecord(metadata) && metadata.phase === "commentary"
     ? "commentary"
     : undefined;
 
 const metadataReasoningItems = (metadata: unknown): MetaReasoningItem[] =>
-  isRecord(metadata) && Array.isArray(metadata.reasoningItems)
+  isMetaMetadataRecord(metadata) && Array.isArray(metadata.reasoningItems)
     ? metadata.reasoningItems.filter(isValidReasoningItem)
     : [];
 
@@ -375,15 +378,14 @@ const pairFunctionCallsWithOutputs = (
     return acc;
   }, new Map<string, TaggedMetaItem>());
 
-  const nonToolOutputs = tagged.filter(
-    ({ item }) => item.type !== "function_call_output",
-  );
+  const emittedOutputCallIds = new Set<string>();
 
   const flushCallBatch = (
     batch: Extract<MetaInputItem, { type: "function_call" }>[],
   ): TaggedMetaItem[] => {
     if (empty(batch)) return [];
     const outputs: TaggedMetaItem[] = batch.map((call) => {
+      emittedOutputCallIds.add(call.call_id);
       const matched = outputByCallId.get(call.call_id);
       return matched ?? {
         item: {
@@ -412,12 +414,24 @@ const pairFunctionCallsWithOutputs = (
     pendingCalls: Extract<MetaInputItem, { type: "function_call" }>[];
   };
 
-  const final = nonToolOutputs.reduce<Accumulator>(
+  const final = tagged.reduce<Accumulator>(
     ({ result, pendingCalls }, entry) => {
       if (entry.item.type === "function_call") {
         return {
           result: [...result, entry],
           pendingCalls: [...pendingCalls, entry.item],
+        };
+      }
+      if (entry.item.type === "function_call_output") {
+        if (
+          !validCallIds.has(entry.item.call_id) ||
+          emittedOutputCallIds.has(entry.item.call_id)
+        ) {
+          return { result, pendingCalls };
+        }
+        return {
+          result: [...result, ...flushCallBatch(pendingCalls)],
+          pendingCalls: [],
         };
       }
       return {
@@ -909,9 +923,6 @@ const canHaveModelMetadata = (event: MetaHistoryEvent): boolean => {
     !event.id.startsWith("auto-clean-") &&
     !event.id.startsWith("auto-thinking-");
 };
-
-const isMetaMetadataRecord = (val: unknown): val is MetaMetadata =>
-  isRecord(val) && val.type === "meta";
 
 const enrichMetaEventsWithMetadata = async (
   events: MetaHistoryEvent[],

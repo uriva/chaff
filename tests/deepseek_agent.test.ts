@@ -527,3 +527,82 @@ Deno.test("deepseekAgentCaller handles noResponseTag, context-limit retry, genJs
 
   assertEquals(jsonResult, { answer: 42 });
 });
+
+Deno.test("buildDeepSeekReq ignores foreign provider metadata and preserves sequential tool-call/output turn boundaries", async () => {
+  const foreignMetaReasoning = {
+    type: "reasoning",
+    id: "rs_meta_foreign",
+    summary: [{ type: "summary_text", text: "Meta thought" }],
+    encrypted_content: "meta-encrypted-blob",
+  };
+  const dsReasoning1 = {
+    type: "reasoning" as const,
+    id: "rs_ds_1",
+    content: [{ type: "reasoning_text" as const, text: "Step 1 thought" }],
+  };
+  const dsReasoning2 = {
+    type: "reasoning" as const,
+    id: "rs_ds_2",
+    content: [{ type: "reasoning_text" as const, text: "Step 2 thought" }],
+  };
+
+  const events: HistoryEvent[] = [
+    participantUtteranceTurn({ name: "Alice", text: "Do two steps" }),
+    // Previous turn came from Meta (foreign provider) — its reasoning MUST NOT leak to DeepSeek
+    ownUtteranceTurnWithMetadata("Previous reply", {
+      type: "meta",
+      responseId: "meta_resp_1",
+      reasoningItems: [foreignMetaReasoning],
+      phase: "commentary",
+    }),
+    // Two sequential DeepSeek tool calls with NO assistant message in between
+    toolUseTurnWithMetadata(
+      { name: "step_one", args: {}, id: "call_step_1" },
+      {
+        type: "deepseek",
+        responseId: "ds_resp_1",
+        reasoningItems: [dsReasoning1],
+      },
+    ),
+    toolResultTurn({ toolCallId: "call_step_1", result: "res 1" }),
+    toolUseTurnWithMetadata(
+      { name: "step_two", args: {}, id: "call_step_2" },
+      {
+        type: "deepseek",
+        responseId: "ds_resp_2",
+        reasoningItems: [dsReasoning2],
+      },
+    ),
+    toolResultTurn({ toolCallId: "call_step_2", result: "res 2" }),
+  ];
+
+  const req = await buildDeepSeekReq(
+    "You are helpful.",
+    [],
+    undefined,
+    "UTC",
+    undefined,
+  )(events);
+
+  // Foreign Meta reasoning must NOT be present
+  assert(
+    !req.input.some(
+      (i) => i.type === "reasoning" && i.id === "rs_meta_foreign",
+    ),
+    "Foreign Meta reasoning must not be replayed to DeepSeek",
+  );
+
+  // Sequential turns must stay strictly paired:
+  // reasoning_1 -> function_call_1 -> function_call_output_1 -> reasoning_2 -> function_call_2 -> function_call_output_2
+  const types = req.input.map((i) => i.type);
+  assertEquals(types, [
+    "message",
+    "message",
+    "reasoning",
+    "function_call",
+    "function_call_output",
+    "reasoning",
+    "function_call",
+    "function_call_output",
+  ]);
+});
