@@ -14,11 +14,14 @@ import {
   injectOpenRouterResponse,
   injectOpenRouterResponseStream,
   injectOpenRouterToken,
+  injectOpenRouterTranscription,
   injectOutputEvent,
   injectTokenUsage,
   inspectMediaUrlToolName,
   noResponseTag,
   openrouterModelVersion,
+  openrouterSttModelVersion,
+  type OpenRouterTranscriptionRequest,
   ownThoughtTurnWithMetadata,
   ownUtteranceTurn,
   ownUtteranceTurnWithMetadata,
@@ -512,7 +515,9 @@ Deno.test("hasOpenRouterToken reflects injected OpenRouter token", async () => {
   assertEquals(injected, true);
 });
 
-Deno.test("buildOpenRouterReq encodes image captions, PDFs, wav/mp3 audio, video, YouTube URLs, and degrades unsupported audio", async () => {
+Deno.test("buildOpenRouterReq encodes image captions, PDFs, wav/mp3 audio, video, YouTube URLs, and transcribes ogg/m4a audio via OpenRouter STT", async () => {
+  const sttRequests: OpenRouterTranscriptionRequest[] = [];
+  const cacheStore: Record<string, unknown> = {};
   const events: HistoryEvent[] = [
     participantUtteranceTurn({
       name: "Alice",
@@ -549,6 +554,11 @@ Deno.test("buildOpenRouterReq encodes image captions, PDFs, wav/mp3 audio, video
         },
         {
           kind: "inline",
+          mimeType: "audio/mp4",
+          dataBase64: "AAAA",
+        },
+        {
+          kind: "inline",
           mimeType: "video/quicktime",
           dataBase64: "AAAA",
         },
@@ -562,13 +572,36 @@ Deno.test("buildOpenRouterReq encodes image captions, PDFs, wav/mp3 audio, video
     }),
   ];
 
-  const req = await buildOpenRouterReq(
-    "You are helpful.",
-    [],
-    undefined,
-    "UTC",
-    undefined,
-  )(events);
+  const req = await pipe(
+    injectCacher(memoryCacher(cacheStore)),
+    injectOpenRouterTranscription((sttReq) => {
+      sttRequests.push(sttReq);
+      return Promise.resolve({
+        text: sttReq.input_audio.format === "ogg"
+          ? "Meet me at 5pm."
+          : "Reminder from m4a.",
+      });
+    }),
+  )(() =>
+    buildOpenRouterReq(
+      "You are helpful.",
+      [],
+      undefined,
+      "UTC",
+      undefined,
+    )(events)
+  )();
+
+  assertEquals(sttRequests, [
+    {
+      model: openrouterSttModelVersion,
+      input_audio: { data: "T2dnUw==", format: "ogg" },
+    },
+    {
+      model: openrouterSttModelVersion,
+      input_audio: { data: "AAAA", format: "m4a" },
+    },
+  ]);
 
   const userMsg = req.input[0];
   assert(userMsg.type === "message" && userMsg.role === "user");
@@ -610,7 +643,14 @@ Deno.test("buildOpenRouterReq encodes image captions, PDFs, wav/mp3 audio, video
   assert(
     parts.some((p) =>
       p.type === "input_text" &&
-      p.text === "[Attachment: ogg voice note]"
+      p.text ===
+        "[Audio transcript (ogg voice note (audio/ogg)): Meet me at 5pm.]"
+    ),
+  );
+  assert(
+    parts.some((p) =>
+      p.type === "input_text" &&
+      p.text === "[Audio transcript (audio/mp4): Reminder from m4a.]"
     ),
   );
   assert(

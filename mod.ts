@@ -478,6 +478,7 @@ export {
 export {
   accessOpenRouterAutoCostTier,
   accessOpenRouterModel,
+  accessOpenRouterSttModel,
   autoRouterPluginsForModel,
   hasOpenRouterToken,
   injectOpenRouterAutoCostTier,
@@ -485,7 +486,9 @@ export {
   injectOpenRouterModel,
   injectOpenRouterResponse,
   injectOpenRouterResponseStream,
+  injectOpenRouterSttModel,
   injectOpenRouterToken,
+  injectOpenRouterTranscription,
   type OpenRouterAutoCostTier,
   type OpenRouterAutoRouterPlugin,
   openrouterDefaultBaseUrl,
@@ -495,6 +498,10 @@ export {
   type OpenRouterResponseRequest,
   type OpenRouterResponseUsage,
   type OpenRouterStreamEvent,
+  type OpenRouterSttAudioFormat,
+  openrouterSttModelVersion,
+  type OpenRouterTranscriptionRequest,
+  type OpenRouterTranscriptionResponse,
 } from "./src/openrouterJson.ts";
 export {
   accessMetaModel,

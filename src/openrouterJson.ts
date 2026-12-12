@@ -13,6 +13,7 @@ import { decodeBase64, encodeBase64 } from "./runtime.ts";
 import { type ModelOpts, validateAgainstSchema } from "./utils.ts";
 
 export const openrouterModelVersion = "openrouter/auto";
+export const openrouterSttModelVersion = "openai/whisper-large-v3";
 export const openrouterDefaultBaseUrl = "https://openrouter.ai/api/v1";
 export const emptyOpenRouterCompletionMessage =
   "OpenRouter returned an empty completion";
@@ -54,6 +55,27 @@ export type OpenRouterReasoningItem = {
 };
 
 export type OpenRouterAudioFormat = "wav" | "mp3";
+
+export type OpenRouterSttAudioFormat =
+  | "wav"
+  | "mp3"
+  | "ogg"
+  | "webm"
+  | "m4a"
+  | "flac"
+  | "aac";
+
+export type OpenRouterTranscriptionRequest = {
+  model: string;
+  input_audio: {
+    data: string;
+    format: OpenRouterSttAudioFormat;
+  };
+};
+
+export type OpenRouterTranscriptionResponse = {
+  text?: string;
+};
 
 export type OpenRouterInputContentPart =
   | { type: "input_text"; text: string }
@@ -228,6 +250,16 @@ export const injectOpenRouterModel = (model: string): Injector =>
 export const accessOpenRouterModel = (): string =>
   openrouterModelInjection.access();
 
+const openrouterSttModelInjection: Injection<() => string> = context(
+  (): string => openrouterSttModelVersion,
+);
+
+export const injectOpenRouterSttModel = (model: string): Injector =>
+  openrouterSttModelInjection.inject(() => model);
+
+export const accessOpenRouterSttModel = (): string =>
+  openrouterSttModelInjection.access();
+
 const openrouterAutoCostTierInjection: Injection<
   () => OpenRouterAutoCostTier | undefined
 > = context((): OpenRouterAutoCostTier | undefined => undefined);
@@ -309,6 +341,42 @@ export const injectOpenRouterResponseStream = (
 export const accessOpenRouterResponseStream =
   openrouterResponseStreamInjection.access;
 
+const createOpenRouterTranscription = async (
+  req: OpenRouterTranscriptionRequest,
+): Promise<OpenRouterTranscriptionResponse> => {
+  const baseUrl = openrouterBaseUrlInjection.access().replace(/\/+$/, "");
+  const response = await fetch(`${baseUrl}/audio/transcriptions`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${openrouterApiKeyInjection.access()}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(req),
+  });
+  if (!response.ok) {
+    const body = await response.text().catch(() => "");
+    throw new Error(
+      `OpenRouter audio transcription failed (${response.status}): ${body}`,
+    );
+  }
+  return await response.json() as OpenRouterTranscriptionResponse;
+};
+
+const openrouterTranscriptionInjection: Injection<
+  typeof createOpenRouterTranscription
+> = context(createOpenRouterTranscription);
+
+export const injectOpenRouterTranscription = (
+  fn: typeof createOpenRouterTranscription,
+): Injector =>
+  pipe(
+    openrouterTranscriptionInjection.inject(fn),
+    injectIsMockModel(() => true),
+  );
+
+export const accessOpenRouterTranscription =
+  openrouterTranscriptionInjection.access;
+
 const supportedImageMimeTypes = new Set([
   "image/jpeg",
   "image/jpg",
@@ -331,6 +399,67 @@ const audioMimeToOpenRouterFormat = (
     return "mp3";
   }
   return undefined;
+};
+
+const audioMimeToSttFormat = (
+  normalizedMime: string,
+): OpenRouterSttAudioFormat | undefined => {
+  const direct = audioMimeToOpenRouterFormat(normalizedMime);
+  if (direct) return direct;
+  if (
+    normalizedMime === "audio/ogg" ||
+    normalizedMime === "audio/opus" ||
+    normalizedMime === "application/ogg"
+  ) {
+    return "ogg";
+  }
+  if (normalizedMime === "audio/webm") return "webm";
+  if (
+    normalizedMime === "audio/mp4" ||
+    normalizedMime === "audio/m4a" ||
+    normalizedMime === "audio/x-m4a"
+  ) {
+    return "m4a";
+  }
+  if (normalizedMime === "audio/flac" || normalizedMime === "audio/x-flac") {
+    return "flac";
+  }
+  if (normalizedMime === "audio/aac" || normalizedMime === "audio/x-aac") {
+    return "aac";
+  }
+  return undefined;
+};
+
+const transcribeAudioWithOpenRouter = async (
+  base64: string,
+  format: OpenRouterSttAudioFormat,
+  mimeType: string,
+  caption?: string,
+): Promise<OpenRouterInputContentPart[]> => {
+  const label = caption ? `${caption} (${mimeType})` : mimeType;
+  try {
+    const cachedTranscribe = makeCache("openrouterAudioTranscription-v1")(
+      (req: OpenRouterTranscriptionRequest) =>
+        openrouterTranscriptionInjection.access(req),
+    );
+    const result = await cachedTranscribe({
+      model: accessOpenRouterSttModel(),
+      input_audio: { data: base64, format },
+    });
+    const transcript = (result.text ?? "").trim();
+    return [{
+      type: "input_text",
+      text: transcript
+        ? `[Audio transcript (${label}): ${transcript}]`
+        : `[Audio (${label}): no speech detected]`,
+    }];
+  } catch (e) {
+    console.error("OpenRouter audio transcription failed:", e);
+    return [{
+      type: "input_text",
+      text: `[Attachment: ${caption || mimeType}]`,
+    }];
+  }
 };
 
 const canonicalVideoMimeType = (normalizedMime: string): string | undefined => {
@@ -438,11 +567,11 @@ const decodeTextAttachment = (
   };
 };
 
-const base64AttachmentToOpenRouterParts = (
+const base64AttachmentToOpenRouterParts = async (
   mimeType: string,
   base64: string,
   caption?: string,
-): OpenRouterInputContentPart[] => {
+): Promise<OpenRouterInputContentPart[]> => {
   const normalized = normalizeMimeType(mimeType);
   if (supportedImageMimeTypes.has(normalized)) {
     const canonicalMime = normalized === "image/jpg"
@@ -475,6 +604,15 @@ const base64AttachmentToOpenRouterParts = (
         input_audio: { data: base64, format: audioFormat },
       },
     ];
+  }
+  const sttFormat = audioMimeToSttFormat(normalized);
+  if (sttFormat) {
+    return await transcribeAudioWithOpenRouter(
+      base64,
+      sttFormat,
+      normalized,
+      caption,
+    );
   }
   const videoMime = canonicalVideoMimeType(normalized);
   if (videoMime) {
@@ -530,7 +668,7 @@ const singleAttachmentToOpenRouterParts = async (
   att: MediaAttachment,
 ): Promise<OpenRouterInputContentPart[]> => {
   if (att.kind === "inline") {
-    return base64AttachmentToOpenRouterParts(
+    return await base64AttachmentToOpenRouterParts(
       att.mimeType,
       att.dataBase64,
       att.caption,
@@ -545,7 +683,7 @@ const singleAttachmentToOpenRouterParts = async (
   }
   const fetched = await fetchFileAttachmentBase64(att);
   if (fetched.kind === "ok") {
-    return base64AttachmentToOpenRouterParts(
+    return await base64AttachmentToOpenRouterParts(
       att.mimeType,
       fetched.base64,
       att.caption,
