@@ -1,5 +1,7 @@
 import {
   type Content,
+  type EmbedContentParameters,
+  type EmbedContentResponse,
   type FunctionDeclaration,
   type GenerateContentParameters,
   type GenerateContentResponse,
@@ -268,6 +270,7 @@ export const geminiProVersion = defaultGeminiModelVersions.pro;
 export const geminiFlashVersion = defaultGeminiModelVersions.flash;
 export const geminiLiteVersion = defaultGeminiModelVersions.lite;
 export const geminiFallbackVersion = defaultGeminiModelVersions.fallback;
+export const geminiEmbeddingVersion = "gemini-embedding-2";
 
 export const geminiModelVersion = (tier: ModelTier = "flash"): string => {
   const versions = geminiModelVersions.access();
@@ -480,6 +483,93 @@ export const geminiGenText = async (
     return execGen(alternateGeminiModelVersion(primaryModel));
   });
   return result.text ?? "";
+};
+
+export type EmbedTextsOpts = {
+  model?: string;
+  outputDimensionality?: number;
+  taskType?: string;
+};
+
+export const geminiEmbedBatchSize = 100;
+
+const embedContentInjection: Injection<
+  (req: EmbedContentParameters) => Promise<EmbedContentResponse>
+> = context((req: EmbedContentParameters) =>
+  new GoogleGenAI({ apiKey: accessGeminiToken() }).models.embedContent(req)
+);
+
+export const injectGeminiEmbedContent = embedContentInjection.inject;
+
+const parseEmbedBatchResponse = (
+  expectedCount: number,
+  response: EmbedContentResponse,
+): number[][] => {
+  const embeddings = response.embeddings ?? [];
+  if (embeddings.length !== expectedCount) {
+    throw new Error(
+      `Gemini embedContent returned ${embeddings.length} embeddings for ${expectedCount} inputs`,
+    );
+  }
+  return embeddings.map((entry, index) => {
+    const values = entry.values;
+    if (!values || empty(values)) {
+      throw new Error(
+        `Gemini embedContent returned an empty vector at index ${index}`,
+      );
+    }
+    return values;
+  });
+};
+
+const embedChunk = (
+  opts: EmbedTextsOpts,
+) =>
+async (chunk: string[]): Promise<number[][]> => {
+  const req: EmbedContentParameters = {
+    model: opts.model ?? geminiEmbeddingVersion,
+    contents: chunk.map((text) => ({
+      parts: [{ text: text.trim() ? text : " " }],
+    })),
+    config: {
+      ...(opts.outputDimensionality !== undefined
+        ? { outputDimensionality: opts.outputDimensionality }
+        : {}),
+      ...(opts.taskType !== undefined ? { taskType: opts.taskType } : {}),
+    },
+  };
+  const response = await conditionalRetry(isRetryableError)(
+    1000,
+    3,
+    (r: EmbedContentParameters) => embedContentInjection.access(r),
+  )(req);
+  return parseEmbedBatchResponse(chunk.length, response);
+};
+
+const chunkArray = <T>(size: number) => (items: T[]): T[][] =>
+  Array.from(
+    { length: Math.ceil(items.length / size) },
+    (_, i) => items.slice(i * size, (i + 1) * size),
+  );
+
+export const geminiEmbedTexts = async (
+  texts: string[],
+  opts: EmbedTextsOpts = {},
+): Promise<number[][]> => {
+  if (empty(texts)) return [];
+  const chunks = chunkArray<string>(geminiEmbedBatchSize)(texts);
+  const results = await map(embedChunk(opts))(chunks);
+  return results.flat();
+};
+
+export const embedTexts = geminiEmbedTexts;
+
+export const embedText = async (
+  text: string,
+  opts: EmbedTextsOpts = {},
+): Promise<number[]> => {
+  const [embedding] = await geminiEmbedTexts([text], opts);
+  return embedding;
 };
 
 type UploadResult = { geminiUri: string; mimeType: string };

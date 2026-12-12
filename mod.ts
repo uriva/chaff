@@ -356,6 +356,12 @@ export {
 } from "./src/continuousCompaction.ts";
 export { createDuplexPair, type DuplexMessage } from "./src/duplex.ts";
 export {
+  embedText,
+  embedTexts,
+  type EmbedTextsOpts,
+  geminiEmbedBatchSize,
+  geminiEmbeddingVersion,
+  geminiEmbedTexts,
   geminiFallbackVersion,
   geminiFlashVersion,
   geminiGenText,
@@ -363,6 +369,7 @@ export {
   geminiModelVersion,
   geminiProVersion,
   geminiThinkingConfig,
+  injectGeminiEmbedContent,
   injectGeminiModelVersions,
   injectGeminiToken,
   isTextLikeGeminiMimeType,
