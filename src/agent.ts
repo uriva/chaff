@@ -34,6 +34,7 @@ import {
 import {
   cleanActiveMemoryToolName,
   defaultSegmentGapMs,
+  inspectMediaUrlToolName,
   isEmojiFlood,
   isRepetitionFlood,
   setThinkingLevelToolName,
@@ -936,7 +937,7 @@ const specInjection: Injection<() => AgentSpec | null> = context(
 );
 
 export const injectAgentSpec = specInjection.inject;
-const getAgentSpec = specInjection.access;
+export const getAgentSpec = specInjection.access;
 
 export type MetadataStore = {
   get: (eventId: string) => Promise<unknown | null>;
@@ -3038,13 +3039,38 @@ const unreadTrailingBatchCallIds = (events: HistoryEvent[]): Set<string> => {
   );
 };
 
+export const isRenderedToolAttachment =
+  (isInspectCall: boolean) => (att: MediaAttachment): boolean =>
+    att.kind === "inline" ||
+    (att.kind === "file" && (Boolean(att.renderInline) || isInspectCall));
+
+export const inspectMediaCallIds = (events: HistoryEvent[]): Set<string> =>
+  new Set(
+    events
+      .filter((e): e is Extract<HistoryEvent, { type: "tool_call" }> =>
+        e.type === "tool_call" && e.name === inspectMediaUrlToolName
+      )
+      .map((e) => e.id),
+  );
+
+const renderedToolAttachments =
+  (inspectIds: ReadonlySet<string>) =>
+  (event: Extract<HistoryEvent, { type: "tool_result" }>): MediaAttachment[] =>
+    (event.attachments ?? []).filter(
+      isRenderedToolAttachment(
+        Boolean(event.toolCallId && inspectIds.has(event.toolCallId)),
+      ),
+    );
+
 export const pruneOldToolResultMedia = (
   events: HistoryEvent[],
   maxRetained = maxRetainedToolResultMediaEvents,
 ): HistoryEvent[] => {
+  const inspectIds = inspectMediaCallIds(events);
+  const getRendered = renderedToolAttachments(inspectIds);
   const mediaToolResultIndices = events.reduce<number[]>(
     (acc, e, idx) =>
-      e.type === "tool_result" && nonempty(e.attachments ?? [])
+      e.type === "tool_result" && nonempty(getRendered(e))
         ? [...acc, idx]
         : acc,
     [],
@@ -3059,10 +3085,12 @@ export const pruneOldToolResultMedia = (
   const keptIndices = new Set<number>();
   [...mediaToolResultIndices].reverse().forEach((idx) => {
     const ev = events[idx];
-    if (ev.type !== "tool_result" || !ev.attachments) return;
+    if (ev.type !== "tool_result") return;
+    const rendered = getRendered(ev);
+    if (empty(rendered)) return;
     const isUnreadTrailingResult = idx > lastNonToolResultIdx ||
       Boolean(ev.toolCallId && trailingBatchCallIds.has(ev.toolCallId));
-    const keys = mediaAttachmentDedupeKeys(ev.attachments);
+    const keys = mediaAttachmentDedupeKeys(rendered);
     const isSuperseded = !isUnreadTrailingResult &&
       nonempty(keys) &&
       keys.some((k) => seenKeys.has(k));
@@ -3078,24 +3106,27 @@ export const pruneOldToolResultMedia = (
   if (keptIndices.size === mediaToolResultIndices.length) return events;
 
   return events.map((event, idx) => {
-    if (
-      event.type !== "tool_result" ||
-      !nonempty(event.attachments ?? []) ||
-      keptIndices.has(idx)
-    ) {
+    if (event.type !== "tool_result" || keptIndices.has(idx)) {
       return event;
     }
-    const notice = formatOmittedToolMediaNotice(
-      event.attachments ?? [],
-      maxRetained,
+    const isInspectCall = Boolean(
+      event.toolCallId && inspectIds.has(event.toolCallId),
     );
+    const rendered = (event.attachments ?? []).filter(
+      isRenderedToolAttachment(isInspectCall),
+    );
+    if (empty(rendered)) return event;
+    const remaining = (event.attachments ?? []).filter(
+      (att) => !isRenderedToolAttachment(isInspectCall)(att),
+    );
+    const notice = formatOmittedToolMediaNotice(rendered, maxRetained);
     const nextResult = event.result.includes(omittedToolMediaNoticePrefix)
       ? event.result
       : `${event.result}\n${notice}`;
     return {
       ...event,
       result: nextResult,
-      attachments: undefined,
+      attachments: nonempty(remaining) ? remaining : undefined,
     };
   });
 };

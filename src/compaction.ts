@@ -674,6 +674,9 @@ export const rollUpSummaryEvents = (timezone: string) =>
   });
 };
 
+const hasCachedSegmentSummary = (segment: HistorySegment): boolean =>
+  inMemorySummaryCache.has(eventsToPlainText(segment.events));
+
 const getCachedSegmentSummaryEvent = (
   timezone: string,
   segment: HistorySegment,
@@ -692,6 +695,47 @@ const getCachedSegmentSummaryEvent = (
     timestamp: segment.start,
     isOwn: true,
   }));
+};
+
+export const dropCompactedSettledSegments = async (
+  segments: HistorySegment[],
+  settledTokenThreshold: number = defaultSettledHistoryTokenThreshold,
+  onlyUseCachedSummaries: boolean = false,
+): Promise<HistoryEvent[]> => {
+  if (empty(segments)) return [];
+  if (segments.length === 1) return segments[0].events;
+
+  const settledSegments = segments.slice(0, -1);
+  const activeSegment = segments[segments.length - 1];
+
+  const settledUpperBound = sum(
+    settledSegments.map((s) => estimateHistoryTokensUpperBound(s.events)),
+  );
+  if (
+    settledUpperBound < settledTokenThreshold ||
+    (onlyUseCachedSummaries && !settledSegments.some(hasCachedSegmentSummary))
+  ) {
+    return [
+      ...settledSegments.flatMap((s) => s.events),
+      ...activeSegment.events,
+    ];
+  }
+
+  const pastTokensList = await Promise.all(
+    settledSegments.map((s) => accessTokenCounter(s.events)),
+  );
+  const shouldCompactSettled = sum(pastTokensList) >= settledTokenThreshold;
+
+  const visibleSettled = settledSegments.flatMap((seg, idx) =>
+    shouldCompactSettled &&
+      pastTokensList[idx] >= 500 &&
+      segmentNeedsCompaction(seg.events) &&
+      (!onlyUseCachedSummaries || hasCachedSegmentSummary(seg))
+      ? seg.events.filter(isSkillLifecycleEventIn(seg.events))
+      : seg.events
+  );
+
+  return [...visibleSettled, ...activeSegment.events];
 };
 
 export const projectSettledSessions = async (

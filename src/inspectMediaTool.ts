@@ -2,16 +2,25 @@ import { encodeBase64 } from "./runtime.ts";
 import { context, type Injection } from "@uri/inject";
 import { z } from "zod/v4";
 import {
+  getAgentSpec,
   getHistory,
   type HistoryEvent,
+  inspectMediaCallIds,
+  isRenderedToolAttachment,
   type MediaAttachment,
   pruneOldToolResultMedia,
+  sanitizeWindowBoundary,
   type Tool,
   type ToolReturn,
 } from "./agent.ts";
-import { applyCleanActiveMemoryDirectives } from "./compaction.ts";
+import {
+  applyCleanActiveMemoryDirectives,
+  dropCompactedSettledSegments,
+  segmentHistoryEvents,
+} from "./compaction.ts";
+import { defaultSegmentGapMs, inspectMediaUrlToolName } from "./utils.ts";
 
-export const inspectMediaUrlToolName = "inspect_media_url";
+export { inspectMediaUrlToolName };
 
 export const defaultInspectMediaTimeoutMs = 30_000;
 
@@ -37,32 +46,42 @@ const isRenderedToolAttachmentForUrl = (
   isInspectCall: boolean,
 ) =>
 (att: MediaAttachment): boolean =>
-  (att.kind === "inline" && att.caption === url) ||
-  (att.kind === "file" &&
-    (Boolean(att.renderInline) || isInspectCall) &&
-    (att.fileUri === url || att.caption === url));
+  isRenderedToolAttachment(isInspectCall)(att) &&
+  ((att.kind === "inline" && att.caption === url) ||
+    (att.kind === "file" && (att.fileUri === url || att.caption === url)));
 
-export const isMediaUrlAlreadyVisibleInHistory = (
+export type MediaVisibilityOptions = {
+  settledGapMs?: number;
+  settledTokenThreshold?: number;
+  onlyUseCachedSummaries?: boolean;
+};
+
+export const isMediaUrlAlreadyVisibleInHistory = async (
   history: HistoryEvent[],
   url: string,
-): boolean => {
-  const activeEvents = pruneOldToolResultMedia(
-    applyCleanActiveMemoryDirectives(history),
+  options?: MediaVisibilityOptions,
+): Promise<boolean> => {
+  const cleaned = applyCleanActiveMemoryDirectives(
+    sanitizeWindowBoundary(history),
   );
-  const inspectCallIds = new Set(
-    activeEvents
-      .filter((e) =>
-        e.type === "tool_call" && e.name === inspectMediaUrlToolName
-      )
-      .map((e) => e.id),
+  const segments = segmentHistoryEvents(
+    cleaned,
+    options?.settledGapMs ?? defaultSegmentGapMs,
   );
+  const visibleBeforePruning = await dropCompactedSettledSegments(
+    segments,
+    options?.settledTokenThreshold,
+    options?.onlyUseCachedSummaries,
+  );
+  const activeEvents = pruneOldToolResultMedia(visibleBeforePruning);
+  const inspectIds = inspectMediaCallIds(activeEvents);
   return activeEvents.some((e) => {
     if (e.type === "participant_utterance") {
       return (e.attachments ?? []).some(attachmentMatchesImageUrl(url));
     }
     if (e.type === "tool_result") {
       const isInspectCall = Boolean(
-        e.toolCallId && inspectCallIds.has(e.toolCallId),
+        e.toolCallId && inspectIds.has(e.toolCallId),
       );
       return (e.attachments ?? []).some(
         isRenderedToolAttachmentForUrl(url, isInspectCall),
@@ -146,8 +165,14 @@ export const inspectMediaUrlTool: Tool<
     ),
   }),
   handler: async ({ url, mimeType }) => {
+    const spec = getAgentSpec();
     const history = await getHistory().catch((): HistoryEvent[] => []);
-    if (isMediaUrlAlreadyVisibleInHistory(history, url)) {
+    if (
+      await isMediaUrlAlreadyVisibleInHistory(history, url, {
+        settledTokenThreshold: spec?.historyCompactionTokenThreshold,
+        onlyUseCachedSummaries: Boolean(spec?.compactHistory),
+      })
+    ) {
       return alreadyVisibleMediaMessage(url);
     }
     const media = await fetchMedia(url, mimeType).catch((error: unknown) =>

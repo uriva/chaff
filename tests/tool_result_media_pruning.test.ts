@@ -199,7 +199,7 @@ Deno.test("runAgent bounds accumulated tool_result images passed to callModel ac
   assertEquals(observedImageCounts, [0, 1, 2, 3, 3, 3]);
 });
 
-Deno.test("isMediaUrlAlreadyVisibleInHistory allows re-inspecting a media URL once pruned from active window", () => {
+Deno.test("isMediaUrlAlreadyVisibleInHistory allows re-inspecting a media URL once pruned from active window", async () => {
   const imageNames = ["a", "b", "c", "d", "e"];
   const history: HistoryEvent[] = [
     participantUtteranceTurn({ name: "user", text: "inspect all" }),
@@ -214,7 +214,7 @@ Deno.test("isMediaUrlAlreadyVisibleInHistory allows re-inspecting a media URL on
   ];
 
   assertEquals(
-    isMediaUrlAlreadyVisibleInHistory(
+    await isMediaUrlAlreadyVisibleInHistory(
       history,
       "https://storage.googleapis.com/example-bucket/a.jpg",
     ),
@@ -222,7 +222,7 @@ Deno.test("isMediaUrlAlreadyVisibleInHistory allows re-inspecting a media URL on
     "Pruned older tool image must no longer be treated as visible",
   );
   assertEquals(
-    isMediaUrlAlreadyVisibleInHistory(
+    await isMediaUrlAlreadyVisibleInHistory(
       history,
       "https://storage.googleapis.com/example-bucket/e.jpg",
     ),
@@ -355,5 +355,147 @@ Deno.test("projectHistoryToModelContext does not collapse distinct file paths th
   assertEquals(
     withAttachments.map((e) => e.attachments?.[0]?.caption),
     ["/work/page-1.png", "/work/page-2.png"],
+  );
+});
+
+Deno.test("projectHistoryToModelContext does not count non-rendered file attachments toward rendered image retention budget", async () => {
+  const rawHistory: HistoryEvent[] = [
+    participantUtteranceTurn({
+      name: "user",
+      text: "inspect images and generate files",
+    }),
+    toolUseTurn({
+      id: "call-img-1",
+      name: "read_image",
+      args: { name: "chart1" },
+    }),
+    toolResultTurn({
+      toolCallId: "call-img-1",
+      result: "Image read successfully: /work/chart1.jpg",
+      attachments: [makeGcsImageAttachment("chart1")],
+    }),
+    toolUseTurn({
+      id: "call-img-2",
+      name: "read_image",
+      args: { name: "chart2" },
+    }),
+    toolResultTurn({
+      toolCallId: "call-img-2",
+      result: "Image read successfully: /work/chart2.jpg",
+      attachments: [makeGcsImageAttachment("chart2")],
+    }),
+    ...[1, 2, 3, 4].flatMap((n) => [
+      toolUseTurn({ id: `call-file-${n}`, name: "export_asset", args: { n } }),
+      toolResultTurn({
+        toolCallId: `call-file-${n}`,
+        result: `Exported asset ${n}`,
+        attachments: [{
+          kind: "file" as const,
+          mimeType: "image/png",
+          fileUri:
+            `https://storage.googleapis.com/example-bucket/asset-${n}.png`,
+          caption: `/work/asset-${n}.png`,
+          renderInline: false,
+        }],
+      }),
+    ]),
+  ];
+
+  const projected = await projectHistoryToModelContext({
+    rawHistory,
+    timezoneIANA: "UTC",
+  });
+
+  const img1 = projected.find(
+    (e): e is Extract<HistoryEvent, { type: "tool_result" }> =>
+      e.type === "tool_result" && e.toolCallId === "call-img-1",
+  );
+  const img2 = projected.find(
+    (e): e is Extract<HistoryEvent, { type: "tool_result" }> =>
+      e.type === "tool_result" && e.toolCallId === "call-img-2",
+  );
+  assertEquals(
+    img1?.attachments?.length,
+    1,
+    "Rendered image 1 must not be evicted by subsequent renderInline: false file attachments",
+  );
+  assertEquals(
+    img2?.attachments?.length,
+    1,
+    "Rendered image 2 must not be evicted by subsequent renderInline: false file attachments",
+  );
+});
+
+Deno.test("isMediaUrlAlreadyVisibleInHistory allows re-inspecting an image from a compacted settled session", async () => {
+  const oldSessionStart = Date.parse("2026-06-01T10:00:00Z");
+  const newSessionStart = oldSessionStart + 2 * 60 * 60 * 1000;
+  const oldImageUrl =
+    "https://storage.googleapis.com/example-bucket/settled-photo.jpg";
+  const activeImageUrl =
+    "https://storage.googleapis.com/example-bucket/active-photo.jpg";
+  const filler = "historical session transcript detail ".repeat(400);
+
+  const history: HistoryEvent[] = [
+    {
+      id: "old-u1",
+      type: "participant_utterance",
+      isOwn: false,
+      name: "user",
+      text: `Please review this older image. ${filler}`,
+      timestamp: oldSessionStart,
+      attachments: [{
+        kind: "file",
+        mimeType: "image/jpeg",
+        fileUri: oldImageUrl,
+        caption: "settled-photo.jpg",
+      }],
+    },
+    {
+      id: "old-a1",
+      type: "own_utterance",
+      isOwn: true,
+      text: `Reviewed the older image in detail. ${filler}`,
+      timestamp: oldSessionStart + 60_000,
+    },
+    {
+      id: "old-u2",
+      type: "participant_utterance",
+      isOwn: false,
+      name: "user",
+      text: `Follow-up notes from the earlier session. ${filler}`,
+      timestamp: oldSessionStart + 120_000,
+    },
+    {
+      id: "old-a2",
+      type: "own_utterance",
+      isOwn: true,
+      text: `Noted all earlier session follow-ups. ${filler}`,
+      timestamp: oldSessionStart + 180_000,
+    },
+    {
+      id: "new-u1",
+      type: "participant_utterance",
+      isOwn: false,
+      name: "user",
+      text: "Now inspect the older photo again and compare with this new one.",
+      timestamp: newSessionStart,
+      attachments: [{
+        kind: "file",
+        mimeType: "image/jpeg",
+        fileUri: activeImageUrl,
+        caption: "active-photo.jpg",
+      }],
+    },
+  ];
+
+  assertEquals(
+    await isMediaUrlAlreadyVisibleInHistory(history, oldImageUrl),
+    false,
+    "Image from a settled session exceeding settledTokenThreshold must not be treated as already visible",
+  );
+  assertEquals(
+    await isMediaUrlAlreadyVisibleInHistory(history, activeImageUrl),
+    true,
+    "Image from the current active session must still be treated as already visible",
   );
 });

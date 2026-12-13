@@ -524,3 +524,62 @@ Deno.test(
     assertEquals(resEvent?.result, body);
   },
 );
+
+Deno.test(
+  "runAgent allows prose tool arguments that quote a compacted placeholder snippet while still rejecting raw placeholder args",
+  async () => {
+    const history: HistoryEvent[] = [
+      participantUtteranceTurn({
+        name: "user",
+        text: "Delegate a debugging investigation to a child thread.",
+      }),
+    ];
+
+    const invokedPrompts: string[] = [];
+    const delegateTool = tool({
+      name: "run_in_new_thread",
+      description: "Delegate a task to a child thread",
+      parameters: z.object({ prompt: z.string() }),
+      handler: ({ prompt }) => {
+        invokedPrompts.push(prompt);
+        return Promise.resolve(`Spawned child thread (${prompt.length} chars)`);
+      },
+    });
+
+    const proseQuotingPlaceholder =
+      'Please inspect why the prior history entry displayed [Compacted argument (3848 chars) — read full args via read_scratch_file("args-call_999")] and re-run the report build cleanly.';
+
+    const state = { step: 0 };
+    await pipe(
+      injectCallModel(() => {
+        state.step++;
+        if (state.step === 1) {
+          return Promise.resolve([
+            toolUseTurn({
+              id: "call-prose-quote",
+              name: "run_in_new_thread",
+              args: { prompt: proseQuotingPlaceholder },
+            }),
+          ]);
+        }
+        return Promise.resolve([ownUtteranceTurn("Delegated investigation.")]);
+      }),
+      agentDeps(history),
+    )(() =>
+      runAgent({
+        provider: "moonshot",
+        maxIterations: 4,
+        tools: [delegateTool],
+        skills: [],
+        prompt: "You are a helpful coordinator.",
+        timezoneIANA: "UTC",
+      })
+    )();
+
+    assertEquals(
+      invokedPrompts,
+      [proseQuotingPlaceholder],
+      "Multi-sentence prompt quoting a compacted placeholder in prose must not be blocked",
+    );
+  },
+);

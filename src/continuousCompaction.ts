@@ -198,9 +198,14 @@ const maxInlineCompactedArgChars = 400;
 
 export const isCompactedToolCallArgsPlaceholderString = (
   value: string,
-): boolean =>
-  value.includes(compactedToolCallArgsMarker) &&
-  value.includes(`${readScratchFileToolName}("${toolCallArgsScratchPrefix}`);
+): boolean => {
+  const trimmed = value.trim();
+  return trimmed.startsWith(compactedToolCallArgsMarker) &&
+    trimmed.indexOf("]") === trimmed.length - 1 &&
+    trimmed.includes(
+      `${readScratchFileToolName}("${toolCallArgsScratchPrefix}`,
+    );
+};
 
 export const containsCompactedToolCallArgsPlaceholder = (
   value: unknown,

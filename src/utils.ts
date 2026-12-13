@@ -256,6 +256,7 @@ export const collapseDuplicatedText = (text: string): string => {
 
 export const cleanActiveMemoryToolName = "clean_active_memory";
 export const setThinkingLevelToolName = "set_thinking_level";
+export const inspectMediaUrlToolName = "inspect_media_url";
 export const defaultSegmentGapMs = 30 * 60 * 1000;
 
 export const summaryIdEndTimestamp = (id: string): number | undefined => {
