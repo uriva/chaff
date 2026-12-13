@@ -182,71 +182,70 @@ const decodeBase64Utf8 = (b64: string): string => {
   }
 };
 
-export const unwrapToolPayload = (text: string): string => {
-  let current = text;
-  for (let i = 0; i < 3; i++) {
-    const trimmed = current.trim();
-    if (
-      (!trimmed.startsWith("{") || !trimmed.endsWith("}")) &&
-      (!trimmed.startsWith("[") || !trimmed.endsWith("]"))
-    ) {
-      break;
+const envelopeMetadataKeys = new Set(["ok", "success"]);
+const thinPayloadKeys: readonly string[] = [
+  "result",
+  "content",
+  "text",
+  "body",
+];
+
+const isThinEnvelope = (
+  obj: Record<string, unknown>,
+  payloadKey: string,
+): boolean =>
+  Object.entries(obj).every(([key, value]) =>
+    key === payloadKey ||
+    envelopeMetadataKeys.has(key) ||
+    value === undefined ||
+    value === null
+  );
+
+const unwrapBase64Content = (obj: Record<string, unknown>): string | null =>
+  obj.encoding === "base64" && typeof obj.content === "string"
+    ? decodeBase64Utf8(obj.content)
+    : null;
+
+const unwrapThinStringField = (
+  obj: Record<string, unknown>,
+  keys: readonly string[],
+): string | null => {
+  const matched = keys.find((key) =>
+    typeof obj[key] === "string" && isThinEnvelope(obj, key)
+  );
+  return matched !== undefined && typeof obj[matched] === "string"
+    ? obj[matched]
+    : null;
+};
+
+const unwrapToolPayloadOnce = (current: string): string | null => {
+  const trimmed = current.trim();
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return null;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (!isRecord(parsed)) return null;
+    if (parsed.success === false || parsed.ok === false) return null;
+    const decoded = unwrapBase64Content(parsed);
+    if (decoded !== null) return decoded;
+    if (isRecord(parsed.data) && isThinEnvelope(parsed, "data")) {
+      const nestedDecoded = unwrapBase64Content(parsed.data);
+      if (nestedDecoded !== null) return nestedDecoded;
+      const nestedString = unwrapThinStringField(parsed.data, [
+        "content",
+        "result",
+      ]);
+      if (nestedString !== null) return nestedString;
     }
-    try {
-      const parsed = JSON.parse(trimmed);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        break;
-      }
-      if (parsed.success === false) {
-        break;
-      }
-      if (parsed.encoding === "base64" && typeof parsed.content === "string") {
-        current = decodeBase64Utf8(parsed.content);
-        continue;
-      }
-      if (
-        parsed.data &&
-        typeof parsed.data === "object" &&
-        !Array.isArray(parsed.data)
-      ) {
-        if (
-          parsed.data.encoding === "base64" &&
-          typeof parsed.data.content === "string"
-        ) {
-          current = decodeBase64Utf8(parsed.data.content);
-          continue;
-        }
-        if (typeof parsed.data.content === "string") {
-          current = parsed.data.content;
-          continue;
-        }
-        if (typeof parsed.data.result === "string") {
-          current = parsed.data.result;
-          continue;
-        }
-      }
-      if (typeof parsed.result === "string") {
-        current = parsed.result;
-        continue;
-      }
-      if (typeof parsed.content === "string") {
-        current = parsed.content;
-        continue;
-      }
-      if (typeof parsed.text === "string") {
-        current = parsed.text;
-        continue;
-      }
-      if (typeof parsed.body === "string") {
-        current = parsed.body;
-        continue;
-      }
-      break;
-    } catch {
-      break;
-    }
+    return unwrapThinStringField(parsed, thinPayloadKeys);
+  } catch {
+    return null;
   }
-  return current;
+};
+
+export const unwrapToolPayload = (text: string, depth = 0): string => {
+  if (depth >= 3) return text;
+  const unwrapped = unwrapToolPayloadOnce(text);
+  return unwrapped === null ? text : unwrapToolPayload(unwrapped, depth + 1);
 };
 
 export const readScratchFileToolName = "read_scratch_file";

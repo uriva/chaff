@@ -11,6 +11,7 @@ import {
   readScratchFileToolName,
   type ToolOutputScratchPad,
   truncateToolOutput,
+  unwrapToolPayload,
 } from "../src/agent.ts";
 import { agentDeps, runForAllProviders } from "../test_helpers.ts";
 
@@ -894,5 +895,88 @@ Deno.test(
       true,
       `Second page should start seamlessly at Line ${secondPageStartLine} with zero missing lines`,
     );
+  },
+);
+
+Deno.test(
+  "unwrapToolPayload preserves structured JSON objects that have body/content/text/result alongside sibling fields",
+  () => {
+    const issuePayload = JSON.stringify({
+      id: "issue_4",
+      number: 4,
+      title: "Track weekly activity",
+      status: "open",
+      body: "Initial description",
+      comments: [{ id: "c1", author: "owner", body: "Approved" }],
+    });
+    assertEquals(unwrapToolPayload(issuePayload), issuePayload);
+
+    const docPayload = JSON.stringify({
+      version: 6,
+      totalChars: 1200,
+      hasMore: true,
+      nextOffset: 500,
+      content: "# Overview\nSome text",
+      pages: [{ id: "overview", title: "Overview" }],
+    });
+    assertEquals(unwrapToolPayload(docPayload), docPayload);
+
+    const messagePayload = JSON.stringify({
+      id: "msg_1",
+      author: "alice",
+      text: "Hello world",
+    });
+    assertEquals(unwrapToolPayload(messagePayload), messagePayload);
+
+    const nestedDataPayload = JSON.stringify({
+      success: true,
+      data: {
+        id: "rec_1",
+        content: "Only one field",
+        extra: 42,
+      },
+    });
+    assertEquals(unwrapToolPayload(nestedDataPayload), nestedDataPayload);
+  },
+);
+
+Deno.test(
+  "unwrapToolPayload unwraps thin success envelopes and base64 content payloads",
+  () => {
+    assertEquals(
+      unwrapToolPayload(
+        JSON.stringify({ success: true, result: "plain text" }),
+      ),
+      "plain text",
+    );
+    assertEquals(
+      unwrapToolPayload(JSON.stringify({ ok: true, content: "doc body" })),
+      "doc body",
+    );
+    assertEquals(
+      unwrapToolPayload(
+        JSON.stringify({ success: true, error: null, body: "payload text" }),
+      ),
+      "payload text",
+    );
+    assertEquals(
+      unwrapToolPayload(
+        JSON.stringify({ success: true, data: { content: "nested text" } }),
+      ),
+      "nested text",
+    );
+    assertEquals(
+      unwrapToolPayload(
+        JSON.stringify({
+          name: "index.ts",
+          sha: "abc123",
+          encoding: "base64",
+          content: btoa("export const x = 1;\n"),
+        }),
+      ),
+      "export const x = 1;\n",
+    );
+    const failed = JSON.stringify({ ok: false, result: "should stay json" });
+    assertEquals(unwrapToolPayload(failed), failed);
   },
 );
