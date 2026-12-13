@@ -958,3 +958,437 @@ Deno.test("injectOpenRouterMaxPrice attaches provider.max_price to agent and gen
   assert(videoOut[0].type === "own_utterance");
   assert(videoOut[0].text.includes("cannot watch video"));
 });
+
+Deno.test("runAgent demotes Responses commentary before synchronous tool calls while replaying reasoning and commentary phase", async () => {
+  const capturedReqs: OpenRouterResponseRequest[] = [];
+  const streamedChunks: string[] = [];
+  const streamedThinking: string[] = [];
+  const history: HistoryEvent[] = [
+    participantUtteranceTurn({ name: "User", text: "Update my preferences." }),
+  ];
+
+  const updateTool = tool({
+    name: "update_preferences",
+    description: "Update user preferences",
+    parameters: z.object({ mode: z.string() }),
+    handler: ({ mode }) => Promise.resolve(JSON.stringify({ updated: mode })),
+  });
+
+  await pipe(
+    injectMetadataStore(noopMetadataStore),
+    injectOpenRouterToken("test-or-key"),
+    injectAccessHistory(() => Promise.resolve(history)),
+    injectOutputEvent((event) => {
+      history.push(event);
+      return Promise.resolve();
+    }),
+    injectOpenRouterResponse((req): Promise<OpenRouterResponseObject> => {
+      capturedReqs.push(req);
+      if (capturedReqs.length === 1) {
+        return Promise.resolve({
+          id: "gen-commentary-1",
+          model: "openai/gpt-6-luna",
+          status: "completed",
+          output: [
+            {
+              type: "reasoning",
+              id: "rs_commentary_1",
+              summary: [],
+              encrypted_content: "enc_commentary_1",
+            },
+            {
+              type: "message",
+              role: "assistant",
+              phase: "commentary",
+              content: [{
+                type: "output_text",
+                text: "Noted, updating your search preferences.",
+              }],
+            },
+            {
+              type: "function_call",
+              call_id: "call_pref_1",
+              name: "update_preferences",
+              arguments: JSON.stringify({ mode: "both" }),
+            },
+          ],
+        });
+      }
+      return Promise.resolve({
+        id: "gen-final-2",
+        model: "openai/gpt-6-luna",
+        status: "completed",
+        output: [
+          {
+            type: "reasoning",
+            id: "rs_final_2",
+            summary: [],
+            encrypted_content: "enc_final_2",
+          },
+          {
+            type: "message",
+            role: "assistant",
+            phase: "final_answer",
+            content: [{
+              type: "output_text",
+              text: "Updated your search preferences to include both options.",
+            }],
+          },
+        ],
+      });
+    }),
+  )(() =>
+    runAgent({
+      provider: "openrouter",
+      prompt: "Update preferences using tools.",
+      tools: [updateTool],
+      maxIterations: 4,
+      disableStreaming: true,
+      timezoneIANA: "UTC",
+      enableCleanActiveMemory: false,
+      enableHistorySearch: false,
+      onStreamChunk: (chunk) => {
+        streamedChunks.push(chunk);
+      },
+      onStreamThinkingChunk: (chunk) => {
+        streamedThinking.push(chunk);
+      },
+    })
+  )();
+
+  assertEquals(capturedReqs.length, 2);
+  const utterances = history.filter((e) => e.type === "own_utterance");
+  assertEquals(utterances.length, 1);
+  assertEquals(
+    utterances[0].text,
+    "Updated your search preferences to include both options.",
+  );
+  assert(
+    history.some((e) =>
+      e.type === "own_thought" &&
+      e.text === "Noted, updating your search preferences."
+    ),
+  );
+  assertEquals(streamedChunks, [
+    "Updated your search preferences to include both options.",
+  ]);
+  assertEquals(streamedThinking, ["Noted, updating your search preferences."]);
+
+  const turn2Input = capturedReqs[1].input;
+  const replayedReasoning = turn2Input.find((i) => i.type === "reasoning");
+  assert(replayedReasoning && replayedReasoning.type === "reasoning");
+  assertEquals(replayedReasoning.encrypted_content, "enc_commentary_1");
+  const commentaryMsg = turn2Input.find(
+    (i) => i.type === "message" && i.role === "assistant",
+  );
+  assert(
+    commentaryMsg && commentaryMsg.type === "message" &&
+      commentaryMsg.role === "assistant",
+  );
+  assertEquals(commentaryMsg.phase, "commentary");
+  assertEquals(
+    commentaryMsg.content,
+    [{ type: "output_text", text: "Noted, updating your search preferences." }],
+  );
+  assertEquals(
+    turn2Input.map((i) => i.type),
+    [
+      "message",
+      "reasoning",
+      "message",
+      "function_call",
+      "function_call_output",
+    ],
+  );
+});
+
+Deno.test("runAgent keeps Responses commentary as own_utterance for deferred-only tool calls and no-tool responses", async () => {
+  const deferredHistory: HistoryEvent[] = [
+    participantUtteranceTurn({ name: "User", text: "Run the background job." }),
+  ];
+  const deferredTool = tool({
+    name: "start_job",
+    description: "Starts a background job",
+    parameters: z.object({}),
+    handler: () => Promise.resolve(undefined),
+  });
+
+  await pipe(
+    injectMetadataStore(noopMetadataStore),
+    injectOpenRouterToken("test-or-key"),
+    injectAccessHistory(() => Promise.resolve(deferredHistory)),
+    injectOutputEvent((event) => {
+      deferredHistory.push(event);
+      return Promise.resolve();
+    }),
+    injectOpenRouterResponse((): Promise<OpenRouterResponseObject> =>
+      Promise.resolve({
+        id: "gen-deferred-1",
+        model: "openai/gpt-6-luna",
+        status: "completed",
+        output: [
+          {
+            type: "message",
+            role: "assistant",
+            phase: "commentary",
+            content: [{
+              type: "output_text",
+              text: "Starting that in the background now.",
+            }],
+          },
+          {
+            type: "function_call",
+            call_id: "call_job_1",
+            name: "start_job",
+            arguments: "{}",
+          },
+        ],
+      })
+    ),
+  )(() =>
+    runAgent({
+      provider: "openrouter",
+      prompt: "Start background jobs when asked.",
+      tools: [deferredTool],
+      deferredToolNames: ["start_job"],
+      maxIterations: 4,
+      disableStreaming: true,
+      timezoneIANA: "UTC",
+      enableCleanActiveMemory: false,
+      enableHistorySearch: false,
+    })
+  )();
+
+  const deferredUtterances = deferredHistory.filter((e) =>
+    e.type === "own_utterance"
+  );
+  assertEquals(deferredUtterances.length, 1);
+  assertEquals(
+    deferredUtterances[0].text,
+    "Starting that in the background now.",
+  );
+
+  // Dynamically deferred tool (not declared in deferredToolNames) still notifies the user
+  const dynamicDeferredHistory: HistoryEvent[] = [
+    participantUtteranceTurn({ name: "User", text: "Run dynamic job." }),
+  ];
+  await pipe(
+    injectMetadataStore(noopMetadataStore),
+    injectOpenRouterToken("test-or-key"),
+    injectAccessHistory(() => Promise.resolve(dynamicDeferredHistory)),
+    injectOutputEvent((event) => {
+      dynamicDeferredHistory.push(event);
+      return Promise.resolve();
+    }),
+    injectOpenRouterResponse((): Promise<OpenRouterResponseObject> =>
+      Promise.resolve({
+        id: "gen-deferred-2",
+        model: "openai/gpt-6-luna",
+        status: "completed",
+        output: [
+          {
+            type: "message",
+            role: "assistant",
+            phase: "commentary",
+            content: [{
+              type: "output_text",
+              text: "Working on that in the background.",
+            }],
+          },
+          {
+            type: "function_call",
+            call_id: "call_job_2",
+            name: "start_job",
+            arguments: "{}",
+          },
+        ],
+      })
+    ),
+  )(() =>
+    runAgent({
+      provider: "openrouter",
+      prompt: "Start background jobs when asked.",
+      tools: [deferredTool],
+      maxIterations: 4,
+      disableStreaming: true,
+      timezoneIANA: "UTC",
+      enableCleanActiveMemory: false,
+      enableHistorySearch: false,
+    })
+  )();
+
+  const dynamicDeferredUtterances = dynamicDeferredHistory.filter((e) =>
+    e.type === "own_utterance"
+  );
+  assertEquals(dynamicDeferredUtterances.length, 1);
+  assertEquals(
+    dynamicDeferredUtterances[0].text,
+    "Working on that in the background.",
+  );
+
+  // Commentary without any tool calls is preserved as an own_utterance
+  const noToolHistory: HistoryEvent[] = [
+    participantUtteranceTurn({ name: "User", text: "Say hello." }),
+  ];
+  await pipe(
+    injectMetadataStore(noopMetadataStore),
+    injectOpenRouterToken("test-or-key"),
+    injectAccessHistory(() => Promise.resolve(noToolHistory)),
+    injectOutputEvent((event) => {
+      noToolHistory.push(event);
+      return Promise.resolve();
+    }),
+    injectOpenRouterResponse((): Promise<OpenRouterResponseObject> =>
+      Promise.resolve({
+        id: "gen-notool-1",
+        model: "openai/gpt-6-luna",
+        status: "completed",
+        output: [{
+          type: "message",
+          role: "assistant",
+          phase: "commentary",
+          content: [{ type: "output_text", text: "Hello there!" }],
+        }],
+      })
+    ),
+  )(() =>
+    runAgent({
+      provider: "openrouter",
+      prompt: "Be helpful.",
+      tools: [],
+      maxIterations: 4,
+      disableStreaming: true,
+      timezoneIANA: "UTC",
+      enableCleanActiveMemory: false,
+      enableHistorySearch: false,
+    })
+  )();
+
+  const noToolUtterances = noToolHistory.filter((e) =>
+    e.type === "own_utterance"
+  );
+  assertEquals(noToolUtterances.length, 1);
+  assertEquals(noToolUtterances[0].text, "Hello there!");
+});
+
+Deno.test("runAgent with streaming OpenRouter routes phase='commentary' deltas to thinking chunks instead of user stream chunks", async () => {
+  const streamedChunks: string[] = [];
+  const streamedThinking: string[] = [];
+  const history: HistoryEvent[] = [
+    participantUtteranceTurn({ name: "User", text: "Check status." }),
+  ];
+  const statusTool = tool({
+    name: "get_status",
+    description: "Get status",
+    parameters: z.object({}),
+    handler: () => Promise.resolve("ok"),
+  });
+  let turn = 0;
+
+  await pipe(
+    injectMetadataStore(noopMetadataStore),
+    injectOpenRouterToken("test-or-key"),
+    injectAccessHistory(() => Promise.resolve(history)),
+    injectOutputEvent((event) => {
+      history.push(event);
+      return Promise.resolve();
+    }),
+    injectOpenRouterResponseStream(() => {
+      turn++;
+      if (turn === 1) {
+        return Promise.resolve(createAsyncStream([
+          {
+            type: "response.output_item.added",
+            output_index: 0,
+            item: {
+              type: "message",
+              role: "assistant",
+              phase: "commentary",
+              content: [],
+            },
+          },
+          {
+            type: "response.output_text.delta",
+            output_index: 0,
+            delta: "Checking now...",
+          },
+          {
+            type: "response.completed",
+            response: {
+              id: "gen-stream-1",
+              model: "openai/gpt-6-luna",
+              status: "completed",
+              output: [
+                {
+                  type: "message",
+                  role: "assistant",
+                  phase: "commentary",
+                  content: [{ type: "output_text", text: "Checking now..." }],
+                },
+                {
+                  type: "function_call",
+                  call_id: "call_status_1",
+                  name: "get_status",
+                  arguments: "{}",
+                },
+              ],
+            },
+          },
+        ]));
+      }
+      return Promise.resolve(createAsyncStream([
+        {
+          type: "response.output_item.added",
+          output_index: 0,
+          item: {
+            type: "message",
+            role: "assistant",
+            phase: "final_answer",
+            content: [],
+          },
+        },
+        {
+          type: "response.output_text.delta",
+          output_index: 0,
+          delta: "Status is ok.",
+        },
+        {
+          type: "response.completed",
+          response: {
+            id: "gen-stream-2",
+            model: "openai/gpt-6-luna",
+            status: "completed",
+            output: [{
+              type: "message",
+              role: "assistant",
+              phase: "final_answer",
+              content: [{ type: "output_text", text: "Status is ok." }],
+            }],
+          },
+        },
+      ]));
+    }),
+  )(() =>
+    runAgent({
+      provider: "openrouter",
+      prompt: "Check status with tool.",
+      tools: [statusTool],
+      maxIterations: 4,
+      timezoneIANA: "UTC",
+      enableCleanActiveMemory: false,
+      enableHistorySearch: false,
+      onStreamChunk: (chunk) => {
+        streamedChunks.push(chunk);
+      },
+      onStreamThinkingChunk: (chunk) => {
+        streamedThinking.push(chunk);
+      },
+    })
+  )();
+
+  assertEquals(streamedChunks, ["Status is ok."]);
+  assertEquals(streamedThinking, ["Checking now..."]);
+  const utterances = history.filter((e) => e.type === "own_utterance");
+  assertEquals(utterances.length, 1);
+  assertEquals(utterances[0].text, "Status is ok.");
+});

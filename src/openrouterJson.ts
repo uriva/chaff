@@ -213,7 +213,11 @@ export type OpenRouterResponseObject = {
 };
 
 export type OpenRouterStreamEvent =
-  | { type: "response.output_text.delta"; delta: string }
+  | {
+    type: "response.output_text.delta";
+    delta: string;
+    output_index?: number;
+  }
   | { type: "response.reasoning_text.delta"; delta: string }
   | { type: "response.reasoning_summary_text.delta"; delta: string }
   | {

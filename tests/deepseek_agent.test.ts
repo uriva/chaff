@@ -396,10 +396,17 @@ Deno.test("deepseekAgentCaller streams reasoning_text and output_text, retries 5
     "Second turn should replay reasoning item from first turn",
   );
   assert(
-    history.some(
-      (e) => e.type === "own_utterance" && e.text.includes("6 * 7 is 42."),
+    capturedReqs[2].input.some(
+      (item) =>
+        item.type === "message" &&
+        item.role === "assistant" &&
+        item.phase === "commentary",
     ),
+    "Second turn should replay commentary phase from first turn",
   );
+  const ownUtterances = history.filter((e) => e.type === "own_utterance");
+  assertEquals(ownUtterances.length, 1);
+  assert(ownUtterances[0].text.includes("6 * 7 is 42."));
 });
 
 Deno.test("deepseekAgentCaller handles noResponseTag, context-limit retry, genJson, and reports token usage", async () => {

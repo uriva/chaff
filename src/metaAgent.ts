@@ -281,7 +281,21 @@ async (e: MetaHistoryEvent): Promise<TaggedMetaItem[]> => {
   }
 
   if (e.type === "own_thought") {
-    if (e.modelMetadata) return [];
+    if (e.modelMetadata) {
+      if (metadataPhase(e.modelMetadata) === "commentary") {
+        return [{
+          responseId: metadataResponseId(e.modelMetadata),
+          reasoningItems: metadataReasoningItems(e.modelMetadata),
+          item: {
+            type: "message",
+            role: "assistant",
+            phase: "commentary",
+            content: [{ type: "output_text", text: e.text || " " }],
+          },
+        }];
+      }
+      return [];
+    }
     const mediaParts = await attachmentsToMetaParts(e.attachments);
     const text = isCompactedSummaryText(e.text)
       ? e.text
@@ -757,11 +771,18 @@ const rawCallMeta = async ({
     if (parsed.reasoningSummary) {
       await handleStreamThinkingChunk(parsed.reasoningSummary);
     }
+    const hasFunctionCall = parsed.parts.some((p) =>
+      p.type === "function_call"
+    );
     await parsed.parts.reduce(
       async (prev, part) => {
         await prev;
         if (part.type === "text" && part.text) {
-          await handleStreamChunk(part.text);
+          if (part.phase === "commentary" && hasFunctionCall) {
+            await handleStreamThinkingChunk(part.text);
+          } else {
+            await handleStreamChunk(part.text);
+          }
         }
       },
       Promise.resolve(),
@@ -782,9 +803,16 @@ const rawCallMeta = async ({
       streamedReasoning.push(delta);
       await handleStreamThinkingChunk(delta);
     } else if (event.type === "response.output_text.delta") {
-      const delta = (event as { delta: string }).delta;
-      streamedText.push(delta);
-      await handleStreamChunk(delta);
+      const ev = event as { delta: string; output_index?: number };
+      const outputItem = ev.output_index !== undefined
+        ? outputByIndex.get(ev.output_index)
+        : undefined;
+      if (outputItem?.type === "message" && outputItem.phase === "commentary") {
+        await handleStreamThinkingChunk(ev.delta);
+      } else {
+        streamedText.push(ev.delta);
+        await handleStreamChunk(ev.delta);
+      }
     } else if (event.type === "response.output_item.added") {
       const ev = event as {
         output_index: number;
@@ -964,7 +992,6 @@ const metaPartToHistoryEvent = (
     ...(index === firstReplayableIndex && !empty(reasoningItems)
       ? { reasoningItems }
       : {}),
-    ...(part.type === "text" && part.phase ? { phase: part.phase } : {}),
   };
 
   if (part.type === "text") {
@@ -984,8 +1011,12 @@ const metaPartToHistoryEvent = (
       storeMetaMetadata(event.id, baseMetadata);
       return event;
     }
-    const event = ownUtteranceTurnWithMetadata(stripped, baseMetadata);
-    storeMetaMetadata(event.id, baseMetadata);
+    const utteranceMetadata: MetaMetadata = {
+      ...baseMetadata,
+      ...(part.phase ? { phase: part.phase } : {}),
+    };
+    const event = ownUtteranceTurnWithMetadata(stripped, utteranceMetadata);
+    storeMetaMetadata(event.id, utteranceMetadata);
     return event;
   }
 

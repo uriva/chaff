@@ -3829,7 +3829,7 @@ const isWarmPrefixCache = (history: HistoryEvent[], now: number): boolean => {
 const estimateBilledHistoryTokensFast = (events: HistoryEvent[]): number =>
   sum(
     events.map((e) =>
-      e.type === "own_thought" && "modelMetadata" in e && e.modelMetadata
+      isNativeModelThought(e)
         ? 0
         : Math.ceil(eventToPlainTextLocal(e).length / 4)
     ),
@@ -4464,6 +4464,34 @@ const recordEmittedUtteranceKeys = (
   });
 };
 
+const isCommentaryUtterance = (
+  event: HistoryEvent,
+): event is Extract<HistoryEvent, { type: "own_utterance" }> =>
+  event.type === "own_utterance" &&
+  isRecord(event.modelMetadata) &&
+  event.modelMetadata.phase === "commentary";
+
+const demoteCommentaryEvent = (event: HistoryEvent): HistoryEvent =>
+  isCommentaryUtterance(event) ? { ...event, type: "own_thought" } : event;
+
+const demoteCommentaryBeforeToolCalls = (
+  events: HistoryEvent[],
+  holdForDeferred: boolean,
+): {
+  events: HistoryEvent[];
+  demotedUtterances: Extract<HistoryEvent, { type: "own_utterance" }>[];
+} => {
+  if (holdForDeferred || !events.some((e) => e.type === "tool_call")) {
+    return { events, demotedUtterances: [] };
+  }
+  const demotedUtterances = events.filter(isCommentaryUtterance);
+  if (empty(demotedUtterances)) return { events, demotedUtterances: [] };
+  return {
+    events: events.map(demoteCommentaryEvent),
+    demotedUtterances,
+  };
+};
+
 const shouldHoldUtterancesForDeferredTools = (
   events: HistoryEvent[],
   deferredToolNames: ReadonlySet<string> | undefined,
@@ -4887,12 +4915,16 @@ export const runAbstractAgent = (
           emitReady,
           deferredToolNamesSet,
         );
+        const {
+          events: readyForEmit,
+          demotedUtterances: demotedCommentaryUtterances,
+        } = demoteCommentaryBeforeToolCalls(emitReady, holdUtterances);
         const heldUtterances = holdUtterances
-          ? emitReady.filter((e) => e.type === "own_utterance")
+          ? readyForEmit.filter((e) => e.type === "own_utterance")
           : [];
         const immediateEvents = holdUtterances
-          ? emitReady.filter((e) => e.type !== "own_utterance")
-          : emitReady;
+          ? readyForEmit.filter((e) => e.type !== "own_utterance")
+          : readyForEmit;
 
         await emitOutputEvents(immediateEvents);
         recordEmittedUtteranceKeys(emittedUtteranceKeys, immediateEvents);
@@ -4902,11 +4934,22 @@ export const runAbstractAgent = (
           undefined,
           skillsArr,
           scratchPad,
-        )(emitReady);
+        )(readyForEmit);
         if (hadDeferred) {
-          if (nonempty(heldUtterances)) {
-            await emitOutputEvents(heldUtterances);
-            recordEmittedUtteranceKeys(emittedUtteranceKeys, heldUtterances);
+          const deferredUtterances = nonempty(heldUtterances)
+            ? heldUtterances
+            : !immediateEvents.some((e) => e.type === "own_utterance")
+            ? demotedCommentaryUtterances.map((e) => ({
+              ...e,
+              id: generateId(),
+            }))
+            : [];
+          if (nonempty(deferredUtterances)) {
+            await emitOutputEvents(deferredUtterances);
+            recordEmittedUtteranceKeys(
+              emittedUtteranceKeys,
+              deferredUtterances,
+            );
           }
           scheduleHistoryCompaction(spec, await getHistory());
           return;
@@ -4917,7 +4960,7 @@ export const runAbstractAgent = (
         retryCounts.doNothing = 0;
 
         const updatedHistory = await getHistory();
-        const hasToolCalls = emitReady.some((ev: HistoryEvent) =>
+        const hasToolCalls = readyForEmit.some((ev: HistoryEvent) =>
           ev.type === "tool_call"
         );
         if (
@@ -4925,7 +4968,7 @@ export const runAbstractAgent = (
             (allToolsTerminal && !hasUnansweredUserMessage(updatedHistory))) &&
           nonempty(updatedHistory) &&
           last(updatedHistory).isOwn &&
-          !emitReady.every((ev: HistoryEvent) => ev.type === "own_thought")
+          !readyForEmit.every((ev: HistoryEvent) => ev.type === "own_thought")
         ) {
           turnEnded = true;
           const toEmit = pendingToUnlearn;
@@ -5122,7 +5165,9 @@ const metadataTextForTokenEstimate = (modelMetadata: unknown): string =>
 const eventTokenCache = new WeakMap<HistoryEvent, number>();
 
 const isNativeModelThought = (e: HistoryEvent): boolean =>
-  e.type === "own_thought" && Boolean(e.modelMetadata);
+  e.type === "own_thought" &&
+  Boolean(e.modelMetadata) &&
+  !(isRecord(e.modelMetadata) && e.modelMetadata.phase === "commentary");
 
 export const estimateTokensLocal = (e: HistoryEvent): number => {
   const cached = eventTokenCache.get(e);

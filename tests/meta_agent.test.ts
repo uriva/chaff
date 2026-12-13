@@ -504,11 +504,9 @@ Deno.test("runAgent with provider: 'meta' runs multi-turn tool loop, replays enc
   assertEquals(toolOut.call_id, "call_add_1");
   assert(toolOut.output.includes("5"));
 
-  assert(
-    history.some((e) =>
-      e.type === "own_utterance" && e.text === "The sum is 5."
-    ),
-  );
+  const ownUtterances = history.filter((e) => e.type === "own_utterance");
+  assertEquals(ownUtterances.length, 1);
+  assertEquals(ownUtterances[0].text, "The sum is 5.");
 
   // Also check [no response] -> do_nothing
   const silentResult = await pipe(

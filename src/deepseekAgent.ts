@@ -287,7 +287,21 @@ async (e: DeepSeekHistoryEvent): Promise<TaggedDeepSeekItem[]> => {
   }
 
   if (e.type === "own_thought") {
-    if (e.modelMetadata) return [];
+    if (e.modelMetadata) {
+      if (metadataPhase(e.modelMetadata) === "commentary") {
+        return [{
+          responseId: metadataResponseId(e.modelMetadata),
+          reasoningItems: metadataReasoningItems(e.modelMetadata),
+          item: {
+            type: "message",
+            role: "assistant",
+            phase: "commentary",
+            content: [{ type: "output_text", text: e.text || " " }],
+          },
+        }];
+      }
+      return [];
+    }
     const mediaParts = await attachmentsToDeepSeekParts(e.attachments);
     const text = isCompactedSummaryText(e.text)
       ? e.text
@@ -861,11 +875,18 @@ const rawCallDeepSeek = async ({
     if (parsed.reasoningText) {
       await handleStreamThinkingChunk(parsed.reasoningText);
     }
+    const hasFunctionCall = parsed.parts.some((p) =>
+      p.type === "function_call"
+    );
     await parsed.parts.reduce(
       async (prev, part) => {
         await prev;
         if (part.type === "text" && part.text) {
-          await handleStreamChunk(part.text);
+          if (part.phase === "commentary" && hasFunctionCall) {
+            await handleStreamThinkingChunk(part.text);
+          } else {
+            await handleStreamChunk(part.text);
+          }
         }
       },
       Promise.resolve(),
@@ -889,9 +910,16 @@ const rawCallDeepSeek = async ({
       streamedReasoning.push(delta);
       await handleStreamThinkingChunk(delta);
     } else if (event.type === "response.output_text.delta") {
-      const delta = (event as { delta: string }).delta;
-      streamedText.push(delta);
-      await handleStreamChunk(delta);
+      const ev = event as { delta: string; output_index?: number };
+      const outputItem = ev.output_index !== undefined
+        ? outputByIndex.get(ev.output_index)
+        : undefined;
+      if (outputItem?.type === "message" && outputItem.phase === "commentary") {
+        await handleStreamThinkingChunk(ev.delta);
+      } else {
+        streamedText.push(ev.delta);
+        await handleStreamChunk(ev.delta);
+      }
     } else if (event.type === "response.output_item.added") {
       const ev = event as {
         output_index: number;
@@ -1071,7 +1099,6 @@ const deepseekPartToHistoryEvent = (
     ...(index === firstReplayableIndex && !empty(reasoningItems)
       ? { reasoningItems }
       : {}),
-    ...(part.type === "text" && part.phase ? { phase: part.phase } : {}),
   };
 
   if (part.type === "text") {
@@ -1091,8 +1118,12 @@ const deepseekPartToHistoryEvent = (
       storeDeepSeekMetadata(event.id, baseMetadata);
       return event;
     }
-    const event = ownUtteranceTurnWithMetadata(stripped, baseMetadata);
-    storeDeepSeekMetadata(event.id, baseMetadata);
+    const utteranceMetadata: DeepSeekMetadata = {
+      ...baseMetadata,
+      ...(part.phase ? { phase: part.phase } : {}),
+    };
+    const event = ownUtteranceTurnWithMetadata(stripped, utteranceMetadata);
+    storeDeepSeekMetadata(event.id, utteranceMetadata);
     return event;
   }
 
