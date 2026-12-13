@@ -4,6 +4,8 @@ import {
   arrayWrapCorrection,
   coerceArgs,
   jsonArrayParseCorrection,
+  numberParseCorrection,
+  rootJsonObjectParseCorrection,
 } from "../src/argCoercion.ts";
 
 const schemaOf = (s: z.ZodType) => z.toJSONSchema(s);
@@ -297,6 +299,86 @@ Deno.test("coerceArgs parses stringified JSON arrays after key rename and inside
 Deno.test("coerceArgs leaves stringified JSON array untouched when schema expects a string", () => {
   const schema = schemaOf(z.object({ payload: z.string() }));
   const input = { payload: '["a", "b"]' };
+  const { args, corrections } = coerceArgs(schema, input);
+  assertEquals(args, input);
+  assertEquals(corrections, []);
+});
+
+Deno.test("coerceArgs parses stringified root JSON object and applies downstream coercions", () => {
+  const schema = schemaOf(
+    z.object({
+      projectId: z.string(),
+      issueNumbers: z.array(z.number()),
+    }),
+  );
+  const { args, corrections } = coerceArgs(
+    schema,
+    '{"project_id": "p1", "issueNumbers": "[3, 4]"}',
+  );
+  assertEquals(args, { projectId: "p1", issueNumbers: [3, 4] });
+  assertEquals(corrections[0], rootJsonObjectParseCorrection);
+  assertEquals(corrections[2], jsonArrayParseCorrection("issueNumbers"));
+});
+
+Deno.test("coerceArgs leaves invalid stringified root JSON untouched", () => {
+  const schema = schemaOf(z.object({ projectId: z.string() }));
+  const { args, corrections } = coerceArgs(schema, "not-json");
+  assertEquals(args, "not-json");
+  assertEquals(corrections, []);
+});
+
+Deno.test("coerceArgs coerces numeric strings in scalar, nullable, and array number fields", () => {
+  const schema = schemaOf(
+    z.object({
+      limit: z.number().int(),
+      ratio: z.number().nullable(),
+      ids: z.array(z.number()),
+      singleId: z.array(z.number()),
+      jsonStringIds: z.array(z.number()),
+    }),
+  );
+  const { args, corrections } = coerceArgs(schema, {
+    limit: " 25 ",
+    ratio: "-1.5",
+    ids: ["3", "4"],
+    singleId: "7",
+    jsonStringIds: '["8", "9"]',
+  });
+  assertEquals(args, {
+    limit: 25,
+    ratio: -1.5,
+    ids: [3, 4],
+    singleId: [7],
+    jsonStringIds: [8, 9],
+  });
+  assertEquals(corrections, [
+    jsonArrayParseCorrection("jsonStringIds"),
+    arrayWrapCorrection("singleId"),
+    numberParseCorrection("limit"),
+    numberParseCorrection("ratio"),
+    numberParseCorrection("ids.0"),
+    numberParseCorrection("ids.1"),
+    numberParseCorrection("singleId.0"),
+    numberParseCorrection("jsonStringIds.0"),
+    numberParseCorrection("jsonStringIds.1"),
+  ]);
+});
+
+Deno.test("coerceArgs does not coerce numeric strings when schema allows strings or string is invalid for integer", () => {
+  const schema = schemaOf(
+    z.object({
+      text: z.string(),
+      either: z.union([z.string(), z.number()]),
+      count: z.number().int(),
+      emptyNum: z.number(),
+    }),
+  );
+  const input = {
+    text: "42",
+    either: "42",
+    count: "3.5",
+    emptyNum: "   ",
+  };
   const { args, corrections } = coerceArgs(schema, input);
   assertEquals(args, input);
   assertEquals(corrections, []);

@@ -134,6 +134,26 @@ export const arrayWrapCorrection = (path: string): string =>
 export const jsonArrayParseCorrection = (path: string) =>
   `parsed "${path}" from JSON array string`;
 
+export const rootJsonObjectParseCorrection =
+  "parsed arguments from JSON object string";
+
+export const numberParseCorrection = (path: string): string =>
+  `parsed "${path}" from numeric string`;
+
+export const parseJsonObjectString = (
+  value: string,
+): Record<string, unknown> | undefined => {
+  const trimmed = value.trim();
+  if (trimmed === "") return {};
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return undefined;
+  try {
+    const parsed = JSON.parse(trimmed);
+    return isPlainObject(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
 // The array schema node when the value at this path is unambiguously meant to
 // be an array: either directly, or via an anyOf with exactly one array branch
 // (e.g. a nullable array). Multiple array branches means ambiguous.
@@ -194,20 +214,12 @@ const parseJsonObjectSteps = (schema: any, args: any, path: Path): Wrap[] => {
     const here = [...path, key];
     const objNode = objectSchemaNode(child);
     if (objNode && typeof value === "string") {
-      const trimmed = value.trim();
-      if (trimmed === "") return [{ path: here, value: {} }];
-      if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
-        try {
-          const parsed = JSON.parse(trimmed);
-          if (isPlainObject(parsed)) {
-            return [
-              { path: here, value: parsed },
-              ...parseJsonObjectSteps(objNode, parsed, here),
-            ];
-          }
-        } catch {
-          return [];
-        }
+      const parsed = parseJsonObjectString(value);
+      if (parsed !== undefined) {
+        return [
+          { path: here, value: parsed },
+          ...parseJsonObjectSteps(objNode, parsed, here),
+        ];
       }
     }
     if (isPlainObject(value)) {
@@ -259,25 +271,121 @@ const parseJsonArraySteps = (schema: any, args: any, path: Path): Wrap[] => {
   });
 };
 
+type NumericKind = "number" | "integer";
+
+const allowsString = (node: any): boolean => {
+  if (!node || typeof node !== "object") return true;
+  if (node.type === "string") return true;
+  if (Array.isArray(node.type) && node.type.includes("string")) return true;
+  if (Array.isArray(node.anyOf)) return node.anyOf.some(allowsString);
+  if (
+    node.type === undefined &&
+    node.properties === undefined &&
+    !Array.isArray(node.oneOf) &&
+    !Array.isArray(node.enum) &&
+    !("const" in node)
+  ) return true;
+  return false;
+};
+
+const numericSchemaKind = (node: any): NumericKind | undefined => {
+  if (!node || typeof node !== "object" || allowsString(node)) {
+    return undefined;
+  }
+  if (node.type === "integer") return "integer";
+  if (node.type === "number") return "number";
+  if (Array.isArray(node.type)) {
+    if (node.type.includes("integer") && !node.type.includes("number")) {
+      return "integer";
+    }
+    if (node.type.includes("number")) return "number";
+    return undefined;
+  }
+  if (Array.isArray(node.anyOf)) {
+    const kinds = node.anyOf
+      .map(numericSchemaKind)
+      .filter((k: NumericKind | undefined): k is NumericKind =>
+        k !== undefined
+      );
+    return kinds.length === 1 ? kinds[0] : undefined;
+  }
+  return undefined;
+};
+
+const decimalNumberPattern = /^-?\d+(?:\.\d+)?$/;
+
+const parseNumericString = (
+  value: string,
+  kind: NumericKind,
+): number | undefined => {
+  const trimmed = value.trim();
+  if (!decimalNumberPattern.test(trimmed)) return undefined;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed)) return undefined;
+  if (kind === "integer" && !Number.isInteger(parsed)) return undefined;
+  return parsed;
+};
+
+const findNumberCoercions = (schema: any, args: any, path: Path): Wrap[] => {
+  if (args === undefined || args === null) return [];
+  if (isPlainObject(args)) {
+    const props = schemaProperties(schema);
+    if (!props) return [];
+    return Object.entries(args).flatMap(([key, value]) =>
+      props[key] === undefined
+        ? []
+        : findNumberCoercions(props[key], value, [...path, key])
+    );
+  }
+  if (Array.isArray(args)) {
+    const arrayNode = arraySchemaNode(schema);
+    if (!arrayNode?.items) return [];
+    return args.flatMap((item, i) => {
+      const itemSchema = Array.isArray(arrayNode.items)
+        ? arrayNode.items[i]
+        : arrayNode.items;
+      return itemSchema === undefined
+        ? []
+        : findNumberCoercions(itemSchema, item, [...path, String(i)]);
+    });
+  }
+  if (typeof args === "string") {
+    const kind = numericSchemaKind(schema);
+    if (!kind) return [];
+    const parsed = parseNumericString(args, kind);
+    return parsed === undefined ? [] : [{ path, value: parsed }];
+  }
+  return [];
+};
+
 export const coerceArgs = (
   schema: any,
   args: unknown,
 ): { args: unknown; corrections: string[] } => {
-  if (args === undefined || args === null) {
-    if (schema?.type === "object" || schemaProperties(schema) !== undefined) {
-      args = {};
-    }
+  const rootParsed = typeof args === "string" && objectSchemaNode(schema)
+    ? parseJsonObjectString(args)
+    : undefined;
+  const rootCorrections = rootParsed !== undefined
+    ? [rootJsonObjectParseCorrection]
+    : [];
+  const normalizedRoot = rootParsed !== undefined
+    ? rootParsed
+    : (args === undefined || args === null) &&
+        (schema?.type === "object" || schemaProperties(schema) !== undefined)
+    ? {}
+    : args;
+  if (!isPlainObject(normalizedRoot)) {
+    return { args: normalizedRoot, corrections: [] };
   }
-  if (!isPlainObject(args)) return { args, corrections: [] };
-  const jsonParsed = parseJsonObjectSteps(schema, args, []);
+  const jsonParsed = parseJsonObjectSteps(schema, normalizedRoot, []);
   const afterJsonParse = jsonParsed.reduce(
     (acc, { path, value }) => setAtPath(acc, path, value),
-    args,
+    normalizedRoot,
   );
   const pathIndex = new Map<string, Path[]>();
   collectPaths(schema, [], pathIndex);
   let current: any = afterJsonParse;
-  const corrections: string[] = [];
+  const corrections: string[] = [...rootCorrections];
   for (let i = 0; i < 32; i++) {
     const rewrite = findRewrite(schema, current, pathIndex, current, []);
     if (!rewrite) break;
@@ -290,10 +398,15 @@ export const coerceArgs = (
     current,
   );
   const wraps = findWraps(schema, afterArrayParse, []);
+  const afterWraps = wraps.reduce(
+    (acc, { path, value }) => setAtPath(acc, path, value),
+    afterArrayParse,
+  );
+  const numberParses = findNumberCoercions(schema, afterWraps, []);
   return {
-    args: wraps.reduce(
+    args: numberParses.reduce(
       (acc, { path, value }) => setAtPath(acc, path, value),
-      afterArrayParse,
+      afterWraps,
     ),
     corrections: [
       ...corrections,
@@ -301,6 +414,7 @@ export const coerceArgs = (
         jsonArrayParseCorrection(path.join("."))
       ),
       ...wraps.map(({ path }) => arrayWrapCorrection(path.join("."))),
+      ...numberParses.map(({ path }) => numberParseCorrection(path.join("."))),
     ],
   };
 };

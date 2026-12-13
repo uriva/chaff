@@ -1,7 +1,11 @@
 import { assertEquals } from "@std/assert";
 import { z } from "zod/v4";
 import { callToResult, createSkillTools, tool } from "../src/agent.ts";
-import { arrayWrapCorrection } from "../src/argCoercion.ts";
+import {
+  arrayWrapCorrection,
+  numberParseCorrection,
+  rootJsonObjectParseCorrection,
+} from "../src/argCoercion.ts";
 
 const findEpisode = tool({
   name: "find_episode",
@@ -292,4 +296,122 @@ Deno.test("callToResult with run_command silently accepts params.spinnerText wit
   if (!out) throw new Error("expected a result");
   assertEquals(out.result.startsWith("[arguments auto-corrected"), false);
   assertEquals(out.result, "found Lost s2e1 timeout=n/a");
+});
+
+Deno.test("callToResult unwraps stringified JSON params wrapper on direct skill tool call", async () => {
+  const skill = {
+    name: "video",
+    description: "video skill",
+    instructions: "x",
+    tools: [findEpisode],
+  };
+  const skillTools = createSkillTools([skill]);
+  const out = await callToResult(skillTools, [skill])({
+    name: "video/find_episode",
+    args: {
+      params: '{"query": {"name": "Lost", "episode": "1", "season": "2"}}',
+    },
+    id: "call-stringified-params",
+  });
+  if (!out) throw new Error("expected a result");
+  if (!out.result.includes(rootJsonObjectParseCorrection)) {
+    throw new Error(
+      `expected root JSON object parse notice, got: ${out.result}`,
+    );
+  }
+  if (!out.result.includes(numberParseCorrection("query.episode"))) {
+    throw new Error(`expected number parse notice, got: ${out.result}`);
+  }
+  if (!out.result.includes("found Lost s2e1")) {
+    throw new Error(`expected handler result, got: ${out.result}`);
+  }
+});
+
+Deno.test("run_command parses stringified JSON params directly", async () => {
+  const skill = {
+    name: "video",
+    description: "video skill",
+    instructions: "x",
+    tools: [findEpisode],
+  };
+  const skillTools = createSkillTools([skill]);
+  const runCommand = skillTools.find((t) => t.name === "run_command");
+  if (!runCommand) throw new Error("run_command missing");
+  const out = await runCommand.handler(
+    {
+      command: "video/find_episode",
+      params: '{"query": {"name": "Lost", "episode": 1, "season": 2}}',
+    },
+    "call-run-cmd-stringified-params",
+  );
+  if (typeof out !== "string") throw new Error("expected string result");
+  if (!out.includes(rootJsonObjectParseCorrection)) {
+    throw new Error(`expected root JSON object parse notice, got: ${out}`);
+  }
+  if (!out.includes("found Lost s2e1")) {
+    throw new Error(`expected handler result, got: ${out}`);
+  }
+});
+
+Deno.test("callToResult preserves legitimate params string field on skill tool", async () => {
+  const rawPayloadTool = tool({
+    name: "send_raw",
+    description: "send raw json payload string",
+    parameters: z.object({ params: z.string() }),
+    handler: ({ params }) => Promise.resolve(`raw=${params}`),
+  });
+  const skill = {
+    name: "net",
+    description: "network skill",
+    instructions: "x",
+    tools: [rawPayloadTool],
+  };
+  const skillTools = createSkillTools([skill]);
+  const out = await callToResult(skillTools, [skill])({
+    name: "net/send_raw",
+    args: { params: '{"ok": true}' },
+    id: "call-legit-params-string",
+  });
+  if (!out) throw new Error("expected a result");
+  assertEquals(out.result, 'raw={"ok": true}');
+});
+
+Deno.test("callToResult coerces numeric strings inside number arrays for skill tool calls", async () => {
+  const trackIssues = tool({
+    name: "track_issues",
+    description: "track active issue numbers",
+    parameters: z.object({
+      projectId: z.string(),
+      issueNumbers: z.array(z.number()).optional(),
+    }),
+    handler: ({ projectId, issueNumbers }) =>
+      Promise.resolve(`${projectId}:${(issueNumbers ?? []).join(",")}`),
+  });
+  const skill = {
+    name: "tracker",
+    description: "tracker skill",
+    instructions: "x",
+    tools: [trackIssues],
+  };
+  const skillTools = createSkillTools([skill]);
+
+  const singleStr = await callToResult(skillTools, [skill])({
+    name: "tracker/track_issues",
+    args: { projectId: "p1", issueNumbers: "3" },
+    id: "call-single-num-str",
+  });
+  if (!singleStr) throw new Error("expected a result");
+  if (!singleStr.result.includes("p1:3")) {
+    throw new Error(`expected coerced single number, got: ${singleStr.result}`);
+  }
+
+  const strArray = await callToResult(skillTools, [skill])({
+    name: "tracker/track_issues",
+    args: { projectId: "p1", issueNumbers: ["3", "4"] },
+    id: "call-num-str-arr",
+  });
+  if (!strArray) throw new Error("expected a result");
+  if (!strArray.result.includes("p1:3,4")) {
+    throw new Error(`expected coerced number array, got: ${strArray.result}`);
+  }
 });

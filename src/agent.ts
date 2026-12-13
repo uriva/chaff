@@ -47,7 +47,7 @@ import {
   zodToCompactTypingString,
   zodToTypingString,
 } from "./toolTyping.ts";
-import { coerceArgs } from "./argCoercion.ts";
+import { coerceArgs, parseJsonObjectString } from "./argCoercion.ts";
 import {
   hasInternalSentTimestampSuffix,
   stripAllInternalSentTimestamps,
@@ -1356,6 +1356,28 @@ const stripNestedSpinnerText = (
   return rest;
 };
 
+const unwrapParamsWrapper = (
+  schema: unknown,
+  args: unknown,
+): unknown => {
+  const schemaProps = isRecord(schema) && isRecord(schema.properties)
+    ? schema.properties
+    : undefined;
+  if (
+    !schemaProps ||
+    "params" in schemaProps ||
+    !isRecord(args) ||
+    Object.keys(args).length !== 1 ||
+    !("params" in args)
+  ) return args;
+  const inner = args.params;
+  if (isRecord(inner)) return inner;
+  if (typeof inner === "string" && parseJsonObjectString(inner) !== undefined) {
+    return inner;
+  }
+  return args;
+};
+
 export const callToResult = (
   // deno-lint-ignore no-explicit-any
   actions: Tool<any>[],
@@ -1435,7 +1457,9 @@ async <T extends ZodType>(fc: FunctionCall): Promise<
     embeddedDirectMatch ??
     embeddedRunCommand;
   const effectiveDirectArgs = embeddedDirectMatch && isRecord(normalizedArgs) &&
-      isRecord(normalizedArgs.params)
+      (isRecord(normalizedArgs.params) ||
+        (typeof normalizedArgs.params === "string" &&
+          parseJsonObjectString(normalizedArgs.params) !== undefined))
     ? normalizedArgs.params
     : normalizedArgs;
   const slashSkillCall = !directMatch &&
@@ -1501,16 +1525,8 @@ async <T extends ZodType>(fc: FunctionCall): Promise<
   }
   const { handler, parameters } = action;
   const jsonSchema = z.toJSONSchema(parameters);
-  const schemaProps = isRecord(jsonSchema) && isRecord(jsonSchema.properties)
-    ? jsonSchema.properties
-    : undefined;
-  const unwrappedArgs = action.name !== runCommandToolName &&
-      schemaProps &&
-      !("params" in schemaProps) &&
-      isRecord(effectiveArgs) &&
-      Object.keys(effectiveArgs).length === 1 &&
-      isRecord(effectiveArgs.params)
-    ? effectiveArgs.params
+  const unwrappedArgs = action.name !== runCommandToolName
+    ? unwrapParamsWrapper(jsonSchema, effectiveArgs)
     : effectiveArgs;
   const coerced = coerceArgs(
     jsonSchema,
@@ -3648,7 +3664,10 @@ export const createSkillTools = (
         const toolJsonSchema = z.toJSONSchema(topLevelMatch.parameters);
         const coerced = coerceArgs(
           toolJsonSchema,
-          stripNestedSpinnerText(toolJsonSchema, params),
+          stripNestedSpinnerText(
+            toolJsonSchema,
+            unwrapParamsWrapper(toolJsonSchema, params),
+          ),
         );
         const prefix = correctionPrefix([
           topLevelToolCorrection(rawCommand),
@@ -3657,7 +3676,7 @@ export const createSkillTools = (
         const parseResult = parseWithCatch(
           topLevelMatch.parameters,
           toolJsonSchema,
-          coerced.args,
+          stripNestedSpinnerText(toolJsonSchema, coerced.args),
         );
         if (!parseResult.ok) {
           return prefix +
@@ -3703,7 +3722,10 @@ export const createSkillTools = (
       const toolJsonSchema = z.toJSONSchema(tool.parameters);
       const coerced = coerceArgs(
         toolJsonSchema,
-        stripNestedSpinnerText(toolJsonSchema, params),
+        stripNestedSpinnerText(
+          toolJsonSchema,
+          unwrapParamsWrapper(toolJsonSchema, params),
+        ),
       );
       const prefix = correctionPrefix([
         ...(rawCommand !== fullToolName
@@ -3714,7 +3736,7 @@ export const createSkillTools = (
       const parseResult = parseWithCatch(
         tool.parameters,
         toolJsonSchema,
-        coerced.args,
+        stripNestedSpinnerText(toolJsonSchema, coerced.args),
       );
       if (!parseResult.ok) {
         if (
