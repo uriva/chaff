@@ -3247,7 +3247,31 @@ const isLearnToolCall = (e: HistoryEvent) =>
 
 const skillNamePrefix = (name: string) => name.slice(0, name.indexOf("/"));
 
-const skillNameFromToolCall = (e: HistoryEvent): string | undefined => {
+const skillPrefixFromQualified = (name: string) =>
+  name.includes("/")
+    ? name.slice(0, name.indexOf("/"))
+    : name.includes(":")
+    ? name.slice(0, name.indexOf(":"))
+    : undefined;
+
+const resolveSkillFromCallName = (name: string, skills: Skill[]) => {
+  const direct = skillPrefixFromQualified(name);
+  if (direct) return direct;
+  if (empty(skills)) return undefined;
+  const resolved = resolveSkillToolFromUnderscore(name, skills) ??
+    resolveUnambiguousBareName(name, skills);
+  return resolved ? skillNamePrefix(resolved) : undefined;
+};
+
+const isSkillMetaToolName = (name: string) =>
+  name === runCommandToolName ||
+  name === learnSkillToolName ||
+  name === unlearnSkillToolName;
+
+const skillNameFromToolCall = (
+  e: HistoryEvent,
+  skills: Skill[] = [],
+): string | undefined => {
   if (e.type !== "tool_call") return undefined;
   const parameters = isRecord(e.parameters) ? e.parameters : {};
   const declared = typeof parameters.skillName === "string"
@@ -3258,8 +3282,10 @@ const skillNameFromToolCall = (e: HistoryEvent): string | undefined => {
     : undefined;
   return (
     declared ??
-      (command?.includes("/") ? skillNamePrefix(command) : undefined) ??
-      (e.name.includes("/") ? skillNamePrefix(e.name) : undefined)
+      (command ? resolveSkillFromCallName(command, skills) : undefined) ??
+      (!isSkillMetaToolName(e.name)
+        ? resolveSkillFromCallName(e.name, skills)
+        : undefined)
   )?.toLowerCase();
 };
 
@@ -3270,14 +3296,17 @@ const isFailedLearnSkillResult = (result: string): boolean =>
   result.includes(skillNotFoundMarkerText) ||
   result.startsWith(skillBudgetExceededMarkerText);
 
+const isSkippedUnlearnResult = (result: string) =>
+  result.includes(skillUnlearnSkippedMarkerText) ||
+  result.includes(skillUnlearnAlreadyInactiveMarkerText);
+
 // A refused unlearn_skill must not deactivate the skill in history replay, or
 // the model would see it gone from its prompt while the runtime kept it.
 const refusedUnlearnCallIds = (history: HistoryEvent[]): Set<string> =>
   new Set(
     history
       .filter((e): e is ToolResult =>
-        e.type === "tool_result" &&
-        e.result.includes(skillUnlearnSkippedMarkerText)
+        e.type === "tool_result" && isSkippedUnlearnResult(e.result)
       )
       .map((e) => e.toolCallId)
       .filter((id): id is string => id !== undefined),
@@ -3326,13 +3355,16 @@ export const activeThinkingLevel = (
     undefined,
   );
 
-const activeSkillNames = (history: HistoryEvent[]): Set<string> => {
+const activeSkillNames = (
+  history: HistoryEvent[],
+  skills: Skill[] = [],
+): Set<string> => {
   const cleaned = applyCleanActiveMemoryDirectives(history);
   const refusedUnlearns = refusedUnlearnCallIds(cleaned);
   const refusedLearns = refusedLearnCallIds(cleaned);
   const names = new Set<string>();
   for (const e of sortedByTimestamp(cleaned)) {
-    const skillName = skillNameFromToolCall(e);
+    const skillName = skillNameFromToolCall(e, skills);
     if (!skillName) continue;
     if (!isUnlearnToolCall(e)) {
       if (!(isLearnToolCall(e) && refusedLearns.has(e.id))) {
@@ -3380,7 +3412,7 @@ const skillUsedInCurrentRequest = (
   );
   return currentRequestEvents(history).some(
     (e) =>
-      skillNameFromToolCall(e) === key ||
+      skillNameFromToolCall(e, [skill]) === key ||
       (e.type === "tool_call" && bareToolNames.has(e.name.toLowerCase())),
   );
 };
@@ -3390,11 +3422,12 @@ const skillUsedInCurrentRequest = (
 const skillReusedAfterDeactivation = (
   history: HistoryEvent[],
   skillName: string,
+  skills: Skill[] = [],
 ): boolean => {
   const key = skillName.toLowerCase();
   const refusedUnlearns = refusedUnlearnCallIds(history);
   return currentRequestEvents(history)
-    .filter((e) => skillNameFromToolCall(e) === key)
+    .filter((e) => skillNameFromToolCall(e, skills) === key)
     .map((e) => isUnlearnToolCall(e) && !refusedUnlearns.has(e.id))
     .reduce(
       ({ deactivated, reused }, deactivatedNow) =>
@@ -3408,12 +3441,13 @@ const skillReusedAfterDeactivation = (
 const skillUnlearnSkipReason = (
   history: HistoryEvent[] | undefined,
   skillName: string,
+  skills: Skill[] = [],
 ): SkillUnlearnSkipReason | undefined => {
   if (!history) return undefined;
-  if (!activeSkillNames(history).has(skillName.toLowerCase())) {
+  if (!activeSkillNames(history, skills).has(skillName.toLowerCase())) {
     return "not_active";
   }
-  return skillReusedAfterDeactivation(history, skillName)
+  return skillReusedAfterDeactivation(history, skillName, skills)
     ? "still_in_use"
     : undefined;
 };
@@ -3428,10 +3462,11 @@ const historyExcludingToolCall = async (
 const skillPreviouslyUsed = async (
   toolCallId: string,
   skillName: string,
+  skills: Skill[] = [],
 ): Promise<boolean> => {
   const history = await historyExcludingToolCall(toolCallId);
   if (!history) return true;
-  return activeSkillNames(history).has(skillName.toLowerCase());
+  return activeSkillNames(history, skills).has(skillName.toLowerCase());
 };
 
 const skillToolPromptLine = (
@@ -3506,7 +3541,7 @@ export const createSkillTools = (
       const priorHistory = await historyExcludingToolCall(toolCallId);
       if (
         priorHistory &&
-        activeSkillNames(priorHistory).has(skill.name.toLowerCase())
+        activeSkillNames(priorHistory, skills).has(skill.name.toLowerCase())
       ) {
         return skillAlreadyActiveMessage(skill.name);
       }
@@ -3542,6 +3577,7 @@ export const createSkillTools = (
       const skipReason = skillUnlearnSkipReason(
         await historyExcludingToolCall(toolCallId),
         skillName,
+        skills,
       );
       return skipReason
         ? skillUnlearnedSkippedMessage(skillName, skipReason)
@@ -3683,7 +3719,7 @@ export const createSkillTools = (
       if (!parseResult.ok) {
         if (
           !isReferenceTool(skill, toolName) &&
-          !(await skillPreviouslyUsed(toolCallId, skillName))
+          !(await skillPreviouslyUsed(toolCallId, skillName, skills))
         ) return skillAutoLoadMessage(skill);
         return prefix +
           `Invalid parameters for ${fullToolName}: ${
@@ -3719,6 +3755,7 @@ const redundantLearnCorrectionText = (skillNamesList: string[]): string =>
 
 const filterRedundantUnlearnSkillCalls = (
   events: HistoryEvent[],
+  skills: Skill[] = [],
 ): HistoryEvent[] => {
   const skillsUsedInBatch = new Set(
     events
@@ -3727,13 +3764,13 @@ const filterRedundantUnlearnSkillCalls = (
         !isUnlearnToolCall(event) &&
         !isLearnToolCall(event)
       )
-      .map(skillNameFromToolCall)
+      .map((event) => skillNameFromToolCall(event, skills))
       .filter((key): key is string => Boolean(key)),
   );
   const seenUnlearns = new Set<string>();
   return events.filter((event) => {
     if (!isUnlearnToolCall(event)) return true;
-    const skillKey = skillNameFromToolCall(event);
+    const skillKey = skillNameFromToolCall(event, skills);
     if (!skillKey) return true;
     if (skillsUsedInBatch.has(skillKey) || seenUnlearns.has(skillKey)) {
       return false;
@@ -3768,6 +3805,9 @@ export const skillUnlearnAppliedMarkerText =
 
 export const skillUnlearnSkippedMarkerText = "left active, nothing changed";
 
+export const skillUnlearnAlreadyInactiveMarkerText =
+  "already inactive (nothing to deactivate)";
+
 export const skillUnlearnedSuccessMessage = (skillName: string): string =>
   `Successfully deactivated/unlearned the skill "${skillName}". Its ${skillUnlearnAppliedMarkerText}.`;
 
@@ -3778,7 +3818,7 @@ export const skillUnlearnedSkippedMessage = (
   reason: SkillUnlearnSkipReason,
 ): string =>
   reason === "not_active"
-    ? `Skill "${skillName}" is not active, so there is nothing to deactivate — ${skillUnlearnSkippedMarkerText}. Do not call ${unlearnSkillToolName} for it again.`
+    ? `Skill "${skillName}" is ${skillUnlearnAlreadyInactiveMarkerText}. Do not call ${unlearnSkillToolName} for it again.`
     : `Skipped: skill "${skillName}" was already deactivated earlier in this same request and has been used again since, so every further ${unlearnSkillToolName} just reloads it on your next call. It is ${skillUnlearnSkippedMarkerText}. Finish the work first; deactivate it once at the end if you still need the context back.`;
 
 const emitSingleLearnSkillEvent = async (skill: Skill): Promise<void> => {
@@ -3877,7 +3917,7 @@ const findIdleActiveSkills = (
   history: HistoryEvent[],
   skills: Skill[],
 ): Skill[] => {
-  const currentActive = activeSkillNames(history);
+  const currentActive = activeSkillNames(history, skills);
   if (currentActive.size === 0) return [];
   const lastUserIndex = history.findLastIndex(
     (e) => e.type === "participant_utterance",
@@ -3889,7 +3929,7 @@ const findIdleActiveSkills = (
     const skillKey = skill.name.toLowerCase();
     if (!currentActive.has(skillKey)) return false;
     if (skillUsedInCurrentRequest(history, skill)) return false;
-    if (skillUnlearnSkipReason(history, skill.name)) return false;
+    if (skillUnlearnSkipReason(history, skill.name, skills)) return false;
 
     const bareToolNames = new Set(
       skill.tools.map((t) =>
@@ -3999,7 +4039,8 @@ const emitPendingUnlearnEvents = async (
   if (empty(toUnlearn)) return;
   const history = await getHistory();
   if (currentRequestExecutedWorkflowTools(history)) return;
-  const currentActive = activeSkillNames(history);
+  const specSkills = getAgentSpec()?.skills ?? toUnlearn;
+  const currentActive = activeSkillNames(history, specSkills);
   const warmCache = isWarmPrefixCache(history, referenceTime);
   const billedHistoryTokens = warmCache
     ? estimateBilledHistoryTokensFast(applyCleanActiveMemoryDirectives(history))
@@ -4009,7 +4050,7 @@ const emitPendingUnlearnEvents = async (
       if (
         !currentActive.has(skill.name.toLowerCase()) ||
         skillUsedInCurrentRequest(history, skill) ||
-        skillUnlearnSkipReason(history, skill.name)
+        skillUnlearnSkipReason(history, skill.name, specSkills)
       ) {
         return false;
       }
@@ -4175,7 +4216,7 @@ const runPreModelDecisions = async (
           spec.prompt,
           history,
           skills,
-          activeSkillNames(history),
+          activeSkillNames(history, skills),
           spec.tools,
         )
         : Promise.resolve({ toLearn: [], toUnlearn: [] }),
@@ -4949,13 +4990,14 @@ export const runAbstractAgent = (
       }
 
       const latestHistoryBeforeEmit = await getHistory();
-      const activeBeforeModelCall = activeSkillNames(history);
+      const activeBeforeModelCall = activeSkillNames(history, skillsArr);
       const emitWithoutDupUnlearns = filterRedundantUnlearnSkillCalls(
         emitWithDescriptions,
+        skillsArr,
       );
       const { filtered: deduplicatedEmit, droppedSkills } =
         filterRedundantLearnSkillCalls(
-          activeSkillNames(latestHistoryBeforeEmit),
+          activeSkillNames(latestHistoryBeforeEmit, skillsArr),
           emitWithoutDupUnlearns,
         );
       if (
@@ -5654,9 +5696,9 @@ const computeSpecForTurn = <T extends AgentInputs>(
   spec: T,
   history: HistoryEvent[],
 ): T => {
-  const activeNames = activeSkillNames(history);
-
   const allPossibleSkills = deduplicateSkills(spec.skills ?? []);
+  const activeNames = activeSkillNames(history, allPossibleSkills);
+
   const activeSkills = allPossibleSkills.filter((s) =>
     activeNames.has(s.name.toLowerCase())
   );

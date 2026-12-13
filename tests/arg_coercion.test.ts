@@ -1,6 +1,10 @@
 import { assertEquals } from "@std/assert";
 import { z } from "zod/v4";
-import { arrayWrapCorrection, coerceArgs } from "../src/argCoercion.ts";
+import {
+  arrayWrapCorrection,
+  coerceArgs,
+  jsonArrayParseCorrection,
+} from "../src/argCoercion.ts";
 
 const schemaOf = (s: z.ZodType) => z.toJSONSchema(s);
 
@@ -227,4 +231,73 @@ Deno.test("coerceArgs wraps scalar items inside array-of-object elements", () =>
   });
   assertEquals(args, { groups: [{ tags: ["a"] }] });
   assertEquals(corrections, [arrayWrapCorrection("groups.0.tags")]);
+});
+
+Deno.test("coerceArgs parses stringified JSON arrays into real arrays", () => {
+  const schema = schemaOf(
+    z.object({
+      tags: z.array(z.string()),
+      emptyList: z.array(z.string()).optional(),
+      nested: z.object({ items: z.array(z.number()) }).optional(),
+    }),
+  );
+  const { args, corrections } = coerceArgs(schema, {
+    tags: '  ["alpha", "beta"]  ',
+    emptyList: "[]",
+    nested: { items: "[1, 2, 3]" },
+  });
+  assertEquals(args, {
+    tags: ["alpha", "beta"],
+    emptyList: [],
+    nested: { items: [1, 2, 3] },
+  });
+  assertEquals(corrections, [
+    jsonArrayParseCorrection("tags"),
+    jsonArrayParseCorrection("emptyList"),
+    jsonArrayParseCorrection("nested.items"),
+  ]);
+});
+
+Deno.test("coerceArgs still wraps non-JSON or malformed bracket strings into single-element arrays", () => {
+  const schema = schemaOf(
+    z.object({
+      tags: z.array(z.string()),
+      raw: z.array(z.string()),
+    }),
+  );
+  const { args, corrections } = coerceArgs(schema, {
+    tags: "single-tag",
+    raw: "[not valid json]",
+  });
+  assertEquals(args, {
+    tags: ["single-tag"],
+    raw: ["[not valid json]"],
+  });
+  assertEquals(corrections, [
+    arrayWrapCorrection("tags"),
+    arrayWrapCorrection("raw"),
+  ]);
+});
+
+Deno.test("coerceArgs parses stringified JSON arrays after key rename and inside array elements", () => {
+  const schema = schemaOf(
+    z.object({
+      groups: z.array(z.object({ tags: z.array(z.string()) })),
+    }),
+  );
+  const { args, corrections } = coerceArgs(schema, {
+    Groups: '[{"tags": "[\\"x\\", \\"y\\"]"}]',
+  });
+  assertEquals(args, { groups: [{ tags: ["x", "y"] }] });
+  assertEquals(corrections.length, 3);
+  assertEquals(corrections[1], jsonArrayParseCorrection("groups"));
+  assertEquals(corrections[2], jsonArrayParseCorrection("groups.0.tags"));
+});
+
+Deno.test("coerceArgs leaves stringified JSON array untouched when schema expects a string", () => {
+  const schema = schemaOf(z.object({ payload: z.string() }));
+  const input = { payload: '["a", "b"]' };
+  const { args, corrections } = coerceArgs(schema, input);
+  assertEquals(args, input);
+  assertEquals(corrections, []);
 });

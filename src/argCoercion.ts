@@ -131,6 +131,9 @@ const applyRewrite = (root: any, rewrite: Rewrite): any =>
 export const arrayWrapCorrection = (path: string): string =>
   `wrapped "${path}" in a single-element array`;
 
+export const jsonArrayParseCorrection = (path: string) =>
+  `parsed "${path}" from JSON array string`;
+
 // The array schema node when the value at this path is unambiguously meant to
 // be an array: either directly, or via an anyOf with exactly one array branch
 // (e.g. a nullable array). Multiple array branches means ambiguous.
@@ -214,6 +217,48 @@ const parseJsonObjectSteps = (schema: any, args: any, path: Path): Wrap[] => {
   });
 };
 
+const parseJsonArrayString = (value: string): unknown[] | undefined => {
+  const trimmed = value.trim();
+  if (!trimmed.startsWith("[") || !trimmed.endsWith("]")) return undefined;
+  try {
+    const parsed = JSON.parse(trimmed);
+    return Array.isArray(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+const parseJsonArraySteps = (schema: any, args: any, path: Path): Wrap[] => {
+  if (!isPlainObject(args)) return [];
+  const props = schemaProperties(schema);
+  if (!props) return [];
+  return Object.entries(args).flatMap(([key, value]) => {
+    const child = props[key];
+    if (child === undefined || value === undefined || value === null) {
+      return [];
+    }
+    const here = [...path, key];
+    const arrayNode = arraySchemaNode(child);
+    if (!arrayNode) return parseJsonArraySteps(child, value, here);
+    if (typeof value === "string") {
+      const parsed = parseJsonArrayString(value);
+      if (!parsed) return [];
+      return [
+        { path: here, value: parsed },
+        ...parsed.flatMap((item, i) =>
+          parseJsonArraySteps(arrayNode.items, item, [...here, String(i)])
+        ),
+      ];
+    }
+    if (Array.isArray(value)) {
+      return value.flatMap((item, i) =>
+        parseJsonArraySteps(arrayNode.items, item, [...here, String(i)])
+      );
+    }
+    return [];
+  });
+};
+
 export const coerceArgs = (
   schema: any,
   args: unknown,
@@ -239,14 +284,22 @@ export const coerceArgs = (
     current = applyRewrite(current, rewrite);
     corrections.push(correctionFor(rewrite));
   }
-  const wraps = findWraps(schema, current, []);
+  const arrayParses = parseJsonArraySteps(schema, current, []);
+  const afterArrayParse = arrayParses.reduce(
+    (acc, { path, value }) => setAtPath(acc, path, value),
+    current,
+  );
+  const wraps = findWraps(schema, afterArrayParse, []);
   return {
     args: wraps.reduce(
       (acc, { path, value }) => setAtPath(acc, path, value),
-      current,
+      afterArrayParse,
     ),
     corrections: [
       ...corrections,
+      ...arrayParses.map(({ path }) =>
+        jsonArrayParseCorrection(path.join("."))
+      ),
       ...wraps.map(({ path }) => arrayWrapCorrection(path.join("."))),
     ],
   };

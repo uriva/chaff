@@ -10,6 +10,7 @@ import {
   ownUtteranceTurn,
   participantUtteranceTurn,
   runCommandToolName,
+  skillUnlearnAlreadyInactiveMarkerText,
   skillUnlearnAppliedMarkerText,
   skillUnlearnSkippedMarkerText,
   unlearnSkillToolName,
@@ -153,8 +154,12 @@ Deno.test(
         `Deactivating an inactive skill must not claim it removed tools. Got: "${result}"`,
       );
       assert(
-        result.includes(skillUnlearnSkippedMarkerText),
-        `A no-op deactivation should say so. Got: "${result}"`,
+        !result.includes(skillUnlearnSkippedMarkerText),
+        `An inactive skill must not claim it was left active. Got: "${result}"`,
+      );
+      assert(
+        result.includes(skillUnlearnAlreadyInactiveMarkerText),
+        `An inactive skill deactivation should confirm it is already inactive. Got: "${result}"`,
       );
     }
     assertEquals(activeSkillNamesIn(history), []);
@@ -179,5 +184,59 @@ Deno.test(
       }"`,
     );
     assertEquals(activeSkillNamesIn(history), []);
+  },
+);
+
+Deno.test(
+  "runAgent - bare and underscore skill tool calls activate the skill so unlearn_skill succeeds",
+  async () => {
+    const underscoreCall: HistoryEvent = {
+      type: "tool_call",
+      id: "call-underscore",
+      name: `${lookupSkillName}_${lookupSkillToolName}`,
+      parameters: { query: "abc" },
+      description: "Looking up via underscore",
+      isOwn: true,
+      timestamp: 1,
+    };
+    const history = await runScriptedTurns([
+      [underscoreCall],
+      [unlearnCall(lookupSkillName)],
+      [ownUtteranceTurn("Done.")],
+    ]);
+
+    const unlearnResults = resultsFor(history, unlearnSkillToolName);
+    assertEquals(unlearnResults.length, 1);
+    assert(
+      unlearnResults[0].includes(skillUnlearnAppliedMarkerText),
+      `Unlearning a skill activated via underscore tool name should succeed. Got: "${
+        unlearnResults[0]
+      }"`,
+    );
+    assertEquals(activeSkillNamesIn(history), []);
+
+    const bareCall: HistoryEvent = {
+      type: "tool_call",
+      id: "call-bare",
+      name: lookupSkillToolName,
+      parameters: { query: "xyz" },
+      description: "Looking up via bare tool name",
+      isOwn: true,
+      timestamp: 1,
+    };
+    const bareHistory = await runScriptedTurns([
+      [bareCall],
+      [unlearnCall(lookupSkillName)],
+      [ownUtteranceTurn("Done.")],
+    ]);
+    const bareUnlearnResults = resultsFor(bareHistory, unlearnSkillToolName);
+    assertEquals(bareUnlearnResults.length, 1);
+    assert(
+      bareUnlearnResults[0].includes(skillUnlearnAppliedMarkerText),
+      `Unlearning a skill activated via bare tool name should succeed. Got: "${
+        bareUnlearnResults[0]
+      }"`,
+    );
+    assertEquals(activeSkillNamesIn(bareHistory), []);
   },
 );

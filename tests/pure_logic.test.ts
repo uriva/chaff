@@ -27,10 +27,25 @@ import {
   type Skill,
   skillLearnedSuccessMessage,
   skillLoadedResultText,
+  skillUnlearnAlreadyInactiveMarkerText,
+  skillUnlearnedSkippedMessage,
+  skillUnlearnSkippedMarkerText,
   systemNotificationPrefix,
   toolResultTurn,
   toolUseTurn,
 } from "../src/agent.ts";
+import {
+  arrayWrapCorrection,
+  coerceArgs,
+  jsonArrayParseCorrection,
+} from "../src/argCoercion.ts";
+import {
+  appendInternalSentTimestamp,
+  formatInternalSentTimestamp,
+  hasInternalSentTimestampSuffix,
+  stripAllInternalSentTimestamps,
+  stripInternalSentTimestampSuffix,
+} from "../src/internalMessageMetadata.ts";
 import {
   buildReq,
   computeInvalidToolCallReplacements,
@@ -2010,5 +2025,65 @@ Deno.test(
       false,
       "Stale safety block utterance from prior turn must be stripped from normalized history",
     );
+  },
+);
+
+Deno.test(
+  "coerceArgs parses stringified JSON arrays while still wrapping plain strings",
+  () => {
+    const schema = z.toJSONSchema(
+      z.object({
+        items: z.array(z.string()),
+        single: z.array(z.string()),
+      }),
+    );
+    const { args, corrections } = coerceArgs(schema, {
+      items: '["one", "two"]',
+      single: "plain",
+    });
+    assertEquals(args, { items: ["one", "two"], single: ["plain"] });
+    assertEquals(corrections, [
+      jsonArrayParseCorrection("items"),
+      arrayWrapCorrection("single"),
+    ]);
+  },
+);
+
+Deno.test(
+  "skillUnlearnedSkippedMessage reports not_active as already inactive without claiming left active",
+  () => {
+    const notActiveMsg = skillUnlearnedSkippedMessage("lookup", "not_active");
+    assert(
+      !notActiveMsg.includes(skillUnlearnSkippedMarkerText),
+      `not_active message must not say left active. Got: "${notActiveMsg}"`,
+    );
+    assert(notActiveMsg.includes(skillUnlearnAlreadyInactiveMarkerText));
+    const stillInUseMsg = skillUnlearnedSkippedMessage(
+      "lookup",
+      "still_in_use",
+    );
+    assert(stillInUseMsg.includes(skillUnlearnSkippedMarkerText));
+  },
+);
+
+Deno.test(
+  "formatInternalSentTimestamp includes weekday and round-trips through strip helpers alongside legacy timestamps",
+  () => {
+    const ts = Date.UTC(2026, 11, 13, 16, 14, 0);
+    const formatted = formatInternalSentTimestamp(ts, "UTC");
+    assert(
+      formatted.startsWith("Sun,"),
+      `Expected weekday prefix in formatted timestamp, got: "${formatted}"`,
+    );
+    const tagged = appendInternalSentTimestamp("hello world", ts, "UTC");
+    assertEquals(hasInternalSentTimestampSuffix(tagged), true);
+    assertEquals(stripInternalSentTimestampSuffix(tagged), "hello world");
+    assertEquals(
+      stripAllInternalSentTimestamps(`${tagged} | ${tagged}`),
+      "hello world | hello world",
+    );
+    const legacy = "hello world — sent Mar 30, 2026, 3:12 PM";
+    assertEquals(hasInternalSentTimestampSuffix(legacy), true);
+    assertEquals(stripInternalSentTimestampSuffix(legacy), "hello world");
   },
 );
