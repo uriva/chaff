@@ -146,3 +146,121 @@ Deno.test(
     );
   },
 );
+
+Deno.test(
+  "DSML <｜DSML｜ calls> split across multiple text parts recovers and executes the full tool call without leaking XML",
+  async () => {
+    const mockHistory: HistoryEvent[] = [
+      participantUtteranceTurn({
+        name: "user",
+        text: `Read ${filePath} and tell me what it says.`,
+      }),
+    ];
+
+    let turn = 0;
+    const fakeCallModel = () => {
+      turn++;
+      return turn === 1
+        ? Promise.resolve([
+          ownUtteranceTurn(
+            `<｜DSML｜ calls>\n<｜DSML｜ invoke name="${toolName}">\n<｜DSML｜ parameter name="path" string="true">${filePath}</｜DSML｜ parameter>\n`,
+          ),
+          ownUtteranceTurn(
+            `<｜DSML｜ parameter name="spinnerText" string="true">${spinnerText}</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>`,
+          ),
+        ])
+        : Promise.resolve([ownUtteranceTurn(finalAnswer)]);
+    };
+
+    await injectCallModel(fakeCallModel)(async () => {
+      await agentDeps(mockHistory)(runAgent)({
+        maxIterations: 10,
+        tools: [readFileTool],
+        prompt: "You are a helpful assistant.",
+        timezoneIANA: "UTC",
+      });
+    })();
+
+    const newEvents = mockHistory.slice(1);
+    assertEquals(
+      newEvents.filter(
+        (e) => e.type === "own_utterance" && e.text !== finalAnswer,
+      ),
+      [],
+      "DSML tool call leaked as visible message",
+    );
+    const calls = newEvents.filter(
+      (e) => e.type === "tool_call" && e.name === toolName,
+    );
+    assertEquals(calls.length, 1);
+    const [call] = calls;
+    assert(
+      call.type === "tool_call" && isRecord(call.parameters) &&
+        call.parameters.path === filePath &&
+        call.parameters.spinnerText === spinnerText,
+      `recovered DSML tool call has wrong arguments: ${JSON.stringify(call)}`,
+    );
+    const results = newEvents.filter((e) => e.type === "tool_result");
+    assertEquals(results.length, 1);
+    assertEquals(
+      results[0].type === "tool_result" && results[0].result,
+      fileContents,
+    );
+  },
+);
+
+Deno.test(
+  "DSML invoke wrapping top-level tool arguments in a params envelope executes cleanly on first try",
+  async () => {
+    const mockHistory: HistoryEvent[] = [
+      participantUtteranceTurn({
+        name: "user",
+        text: `Read ${filePath} and tell me what it says.`,
+      }),
+    ];
+
+    let turn = 0;
+    const fakeCallModel = () => {
+      turn++;
+      return turn === 1
+        ? Promise.resolve([
+          ownUtteranceTurn(
+            [
+              "<｜DSML｜ calls>",
+              `<｜DSML｜ invoke name="${toolName}">`,
+              `<｜DSML｜ parameter name="functionName" string="true">${toolName}</｜DSML｜ parameter>`,
+              `<｜DSML｜ parameter name="params" string="false">${
+                JSON.stringify({ path: filePath, spinnerText })
+              }</｜DSML｜ parameter>`,
+              "</｜DSML｜ invoke>",
+              "</｜DSML｜ calls>",
+            ].join("\n"),
+          ),
+        ])
+        : Promise.resolve([ownUtteranceTurn(finalAnswer)]);
+    };
+
+    await injectCallModel(fakeCallModel)(async () => {
+      await agentDeps(mockHistory)(runAgent)({
+        maxIterations: 10,
+        tools: [readFileTool],
+        prompt: "You are a helpful assistant.",
+        timezoneIANA: "UTC",
+      });
+    })();
+
+    const newEvents = mockHistory.slice(1);
+    assertEquals(
+      newEvents.filter(
+        (e) => e.type === "own_utterance" && e.text !== finalAnswer,
+      ),
+      [],
+    );
+    const results = newEvents.filter((e) => e.type === "tool_result");
+    assertEquals(results.length, 1);
+    assertEquals(
+      results[0].type === "tool_result" && results[0].result,
+      fileContents,
+    );
+  },
+);

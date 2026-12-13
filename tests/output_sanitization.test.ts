@@ -513,3 +513,117 @@ Deno.test("sanitizeModelOutput drops a whitespace-only own_utterance instead of 
     "whitespace-only utterances must not reach the user",
   );
 });
+
+Deno.test("sanitizeModelOutput recovers DSML <｜DSML｜ calls> tool invocation with string and JSON params", () => {
+  const dsml = [
+    "<｜DSML｜ calls>",
+    '<｜DSML｜ invoke name="run_command">',
+    '<｜DSML｜ parameter name="command" string="true">workspace/run_shell</｜DSML｜ parameter>',
+    '<｜DSML｜ parameter name="params" string="false">{"command": "git status --short", "limit": 5}</｜DSML｜ parameter>',
+    "</｜DSML｜ invoke>",
+    "</｜DSML｜ calls>",
+  ].join("\n");
+  const { emit } = sanitizeModelOutput(
+    [participantUtteranceTurn({ name: "user", text: "Check repo status" })],
+    [ownUtteranceTurn(dsml)],
+  );
+  assertEquals(emit.length, 1);
+  const [call] = emit;
+  assertEquals(call.type, "tool_call");
+  if (call.type !== "tool_call") throw new Error("unreachable");
+  assertEquals(call.name, "run_command");
+  assertEquals(paramField(call.parameters, "command"), "workspace/run_shell");
+  assertEquals(paramField(call.parameters, "params"), {
+    command: "git status --short",
+    limit: 5,
+  });
+});
+
+Deno.test("sanitizeModelOutput recovers prose preamble plus ASCII <|DSML|function_calls> with multiple invokes", () => {
+  const dsml = [
+    "Checking both files now.",
+    "",
+    "<|DSML|function_calls>",
+    '<|DSML|invoke name="workspace/read_file">',
+    '<|DSML|parameter name="path" string="true">/tmp/a.txt</|DSML|parameter>',
+    "</|DSML|invoke>",
+    '<|DSML|invoke name="finish_task">',
+    '<|DSML|parameter name="summary" string="true">All checked.</|DSML|parameter>',
+    "</|DSML|invoke>",
+    "</|DSML|function_calls>",
+  ].join("\n");
+  const { emit } = sanitizeModelOutput(
+    [participantUtteranceTurn({ name: "user", text: "Inspect and finish" })],
+    [ownUtteranceTurn(dsml)],
+  );
+  assertEquals(emit.length, 3);
+  const [utterance, firstCall, secondCall] = emit;
+  assertEquals(utterance.type, "own_utterance");
+  if (utterance.type !== "own_utterance") throw new Error("unreachable");
+  assertEquals(utterance.text, "Checking both files now.");
+  assertEquals(firstCall.type, "tool_call");
+  assertEquals(secondCall.type, "tool_call");
+  if (firstCall.type !== "tool_call" || secondCall.type !== "tool_call") {
+    throw new Error("unreachable");
+  }
+  assertEquals(firstCall.name, "workspace/read_file");
+  assertEquals(paramField(firstCall.parameters, "path"), "/tmp/a.txt");
+  assertEquals(secondCall.name, "finish_task");
+  assertEquals(paramField(secondCall.parameters, "summary"), "All checked.");
+});
+
+Deno.test("sanitizeModelOutput recovers truncated unclosed DSML invoke without leaking XML", () => {
+  const truncated = [
+    "<｜DSML｜ calls>",
+    '<｜DSML｜ invoke name="finish_task">',
+    '<｜DSML｜ parameter name="result" string="true">Partial report cut off before close',
+  ].join("\n");
+  const { emit } = sanitizeModelOutput(
+    [participantUtteranceTurn({ name: "user", text: "Wrap up" })],
+    [ownUtteranceTurn(truncated)],
+  );
+  assertEquals(emit.length, 1);
+  const [call] = emit;
+  assertEquals(call.type, "tool_call");
+  if (call.type !== "tool_call") throw new Error("unreachable");
+  assertEquals(call.name, "finish_task");
+  assertEquals(call.parameters, {});
+});
+
+Deno.test("sanitizeModelOutput throws on unrecoverable bare DSML wrapper with no invoke name", () => {
+  assertThrows(() =>
+    sanitizeModelOutput(
+      [participantUtteranceTurn({ name: "user", text: "hi" })],
+      [ownUtteranceTurn("<｜DSML｜ calls>\n")],
+    )
+  );
+});
+
+Deno.test("sanitizeModelOutput does not promote DSML tool call echoed from a prior tool_result", () => {
+  const echoed = [
+    "<｜DSML｜ calls>",
+    '<｜DSML｜ invoke name="check_status">',
+    '<｜DSML｜ parameter name="id" string="true">42</｜DSML｜ parameter>',
+    "</｜DSML｜ invoke>",
+    "</｜DSML｜ calls>",
+  ].join("\n");
+  const { emit } = sanitizeModelOutput(
+    [
+      participantUtteranceTurn({ name: "user", text: "Read log" }),
+      {
+        type: "tool_result",
+        id: "tr-1",
+        toolCallId: "tc-1",
+        result: `Transcript line: ${echoed}`,
+        timestamp: 1,
+        isOwn: true,
+      },
+    ],
+    [ownUtteranceTurn(echoed)],
+  );
+  assertEquals(
+    emit.filter((e) => e.type === "tool_call").length,
+    0,
+    "echoed DSML from a tool_result must not be promoted into a real tool call",
+  );
+});

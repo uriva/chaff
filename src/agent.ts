@@ -1484,7 +1484,11 @@ async <T extends ZodType>(fc: FunctionCall): Promise<
         | undefined,
       {
         command: skillCommand,
-        params: normalizedArgs,
+        params: isRecord(normalizedArgs) &&
+            Object.keys(normalizedArgs).length === 1 &&
+            isRecord(normalizedArgs.params)
+          ? normalizedArgs.params
+          : normalizedArgs,
       },
     ]
     : [undefined, normalizedArgs];
@@ -1497,9 +1501,20 @@ async <T extends ZodType>(fc: FunctionCall): Promise<
   }
   const { handler, parameters } = action;
   const jsonSchema = z.toJSONSchema(parameters);
+  const schemaProps = isRecord(jsonSchema) && isRecord(jsonSchema.properties)
+    ? jsonSchema.properties
+    : undefined;
+  const unwrappedArgs = action.name !== runCommandToolName &&
+      schemaProps &&
+      !("params" in schemaProps) &&
+      isRecord(effectiveArgs) &&
+      Object.keys(effectiveArgs).length === 1 &&
+      isRecord(effectiveArgs.params)
+    ? effectiveArgs.params
+    : effectiveArgs;
   const coerced = coerceArgs(
     jsonSchema,
-    hoistNestedSpinnerText(jsonSchema, effectiveArgs),
+    hoistNestedSpinnerText(jsonSchema, unwrappedArgs),
   );
   const prefix = correctionPrefix([
     ...invocationCorrections,
@@ -1801,7 +1816,21 @@ const stripThoughtTagBlocks = (text: string): string =>
 // the normal coerceArgs / "Invalid parameters" self-correction loop makes the
 // model retry cleanly.
 export const mangledToolCallPattern: RegExp =
-  /(?:<\s*call\s*:|(?:^|\b)(?:start_?call\s*[:.]|print\s*\(\s*default_api|default_api\s*[.:]\s*[a-z_][\w]*\s*[({]|`{3}\s*tool_code|tool_code\s*[:{])|<\s*tool_call\b)/i;
+  /(?:<\s*call\s*:|<[|\uFF5C]DSML[|\uFF5C]|(?:^|\b)(?:start_?call\s*[:.]|print\s*\(\s*default_api|default_api\s*[.:]\s*[a-z_][\w]*\s*[({]|`{3}\s*tool_code|tool_code\s*[:{])|<\s*tool_call\b)/i;
+
+const dsmlTagPattern = /<[|\uFF5C]DSML[|\uFF5C]/i;
+const dsmlCompleteCallsPattern =
+  /<[|\uFF5C]DSML[|\uFF5C]\s*(?:function_)?calls\b[^>]*>([\s\S]*?)<\/[|\uFF5C]DSML[|\uFF5C]\s*(?:function_)?calls\s*>/gi;
+const dsmlCompleteInvokePattern =
+  /<[|\uFF5C]DSML[|\uFF5C]\s*invoke\s+name="([^"]+)"[^>]*>([\s\S]*?)<\/[|\uFF5C]DSML[|\uFF5C]\s*invoke\s*>/gi;
+const dsmlUnclosedInvokePattern =
+  /<[|\uFF5C]DSML[|\uFF5C]\s*invoke\s+name="([^"]+)"[^>]*>([\s\S]*)$/i;
+const dsmlParamPattern =
+  /<[|\uFF5C]DSML[|\uFF5C]\s*parameter\s+name="([^"]+)"(?:\s+string="(true|false)")?[^>]*>([\s\S]*?)<\/[|\uFF5C]DSML[|\uFF5C]\s*parameter\s*>/gi;
+const dsmlUnclosedTailPattern =
+  /<[|\uFF5C]DSML[|\uFF5C]\s*(?:function_)?(?:calls|invoke)\b[\s\S]*$/i;
+const dsmlSingleBlockPattern =
+  /^<[|\uFF5C]DSML[|\uFF5C]\s*(?:function_)?(?:calls|invoke)\b[\s\S]*<\/[|\uFF5C]DSML[|\uFF5C]\s*(?:function_)?(?:calls|invoke)\s*>$/i;
 
 const isMangledToolCall = (text: string): boolean =>
   mangledToolCallPattern.test(text.trim());
@@ -1863,11 +1892,104 @@ const cleanMangledToolCallText = (text: string): string =>
     ).replace(/^print\s*\(\s*/i, ""),
   ).trim();
 
+const parseDsmlParamValue = (raw: string, stringAttr?: string): unknown => {
+  if (stringAttr === "true") return raw;
+  const trimmed = raw.trim();
+  if (!trimmed) return raw;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    return trimmed.startsWith("{") ? (parseLooseArgs(trimmed) ?? raw) : raw;
+  }
+};
+
+const parseDsmlInvokeBody = (
+  name: string,
+  body: string,
+): Record<string, unknown> => {
+  const raw = Object.fromEntries(
+    [...body.matchAll(dsmlParamPattern)].map((m) => [
+      m[1],
+      parseDsmlParamValue(m[3], m[2]),
+    ]),
+  );
+  const keys = Object.keys(raw);
+  if (
+    keys.length === 2 &&
+    raw.functionName === name &&
+    isRecord(raw.params)
+  ) {
+    return raw.params;
+  }
+  return raw;
+};
+
+const extractDsmlInvokesFromBlock = (
+  block: string,
+): { name: string; args: Record<string, unknown> }[] => {
+  const complete = [...block.matchAll(dsmlCompleteInvokePattern)].map((m) => {
+    const name = m[1].trim();
+    return { name, args: parseDsmlInvokeBody(name, m[2]) };
+  });
+  if (nonempty(complete)) return complete;
+  const unclosed = block.match(dsmlUnclosedInvokePattern);
+  if (!unclosed) return [];
+  const name = unclosed[1].trim();
+  return [{ name, args: parseDsmlInvokeBody(name, unclosed[2]) }];
+};
+
+const extractDsmlCalls = (
+  inputText: string,
+): {
+  remainingText: string;
+  parsedCalls: { name: string; args: Record<string, unknown> }[];
+  hadDsml: boolean;
+} => {
+  if (!dsmlTagPattern.test(inputText)) {
+    return { remainingText: inputText, parsedCalls: [], hadDsml: false };
+  }
+  const callsFromWrappers = [...inputText.matchAll(dsmlCompleteCallsPattern)]
+    .flatMap((m) => extractDsmlInvokesFromBlock(m[1]));
+  const afterWrappers = inputText.replace(dsmlCompleteCallsPattern, "");
+  const standaloneInvokes = [
+    ...afterWrappers.matchAll(dsmlCompleteInvokePattern),
+  ].map((m) => {
+    const name = m[1].trim();
+    return { name, args: parseDsmlInvokeBody(name, m[2]) };
+  });
+  const afterComplete = afterWrappers.replace(dsmlCompleteInvokePattern, "");
+  const unclosedMatch = afterComplete.match(dsmlUnclosedTailPattern);
+  const unclosedCalls = unclosedMatch
+    ? extractDsmlInvokesFromBlock(unclosedMatch[0])
+    : [];
+  const remainingText = (
+    unclosedMatch
+      ? afterComplete.replace(dsmlUnclosedTailPattern, "")
+      : afterComplete
+  ).trim();
+  const parsedCalls = [
+    ...callsFromWrappers,
+    ...standaloneInvokes,
+    ...unclosedCalls,
+  ];
+  if (empty(parsedCalls)) {
+    throw new Error(
+      `Detected a DSML tool call rendered as visible text but could not recover it: ${
+        inputText.slice(0, 200)
+      }`,
+    );
+  }
+  return { remainingText, parsedCalls, hadDsml: true };
+};
+
 // Recovers a { name, args } function call from a mangled tool-call utterance.
 // Returns undefined if we cannot even recover a tool name.
 export const parseMangledToolCall = (
   text: string,
 ): { name: string; args: Record<string, unknown> } | undefined => {
+  if (dsmlTagPattern.test(text)) {
+    return extractDsmlInvokesFromBlock(text)[0];
+  }
   const cleaned = cleanMangledToolCallText(text);
   const nameMatch = cleaned.match(mangledToolNamePattern);
   if (!nameMatch) return undefined;
@@ -1887,6 +2009,7 @@ export const parseMangledToolCall = (
 // last character. Joining utterance fragments is only safe under this
 // condition — otherwise genuine user-facing text could be swallowed.
 const isSingleMangledCall = (text: string): boolean => {
+  if (dsmlSingleBlockPattern.test(text.trim())) return true;
   if (!isMangledToolCall(text)) return false;
   const cleaned = cleanMangledToolCallText(text);
   const nameMatch = cleaned.match(mangledToolNamePattern);
@@ -1993,7 +2116,9 @@ const toolResultContainsMangledCall = (
   history.some((event) =>
     event.type === "tool_result" &&
     isMangledToolCall(event.result) &&
-    parseMangledToolCall(event.result)?.name === name
+    (parseMangledToolCall(event.result)?.name === name ||
+      (dsmlTagPattern.test(event.result) &&
+        extractDsmlInvokesFromBlock(event.result).some((c) => c.name === name)))
   );
 
 const xmlCallTagPattern =
@@ -2021,14 +2146,16 @@ const extractRawCallTags = (
   event: HistoryEvent,
   inputText: string,
 ): { remainingText: string; calls: HistoryEvent[]; hadCallTag: boolean } => {
-  const xmlMatches = [...inputText.matchAll(xmlCallTagPattern)];
-  const afterXml = inputText.replace(xmlCallTagPattern, "");
+  const dsml = extractDsmlCalls(inputText);
+  const xmlMatches = [...dsml.remainingText.matchAll(xmlCallTagPattern)];
+  const afterXml = dsml.remainingText.replace(xmlCallTagPattern, "");
   const inlineMatches = [...afterXml.matchAll(inlineCallTagPattern)];
   const remainingText = afterXml
     .replace(inlineCallTagPattern, "")
     .replace(closingCallTagPattern, "")
     .trim();
   const parsedCalls = [
+    ...dsml.parsedCalls,
     ...xmlMatches.map((m) => ({
       name: m[1],
       args: parseLooseArgs(m[2]) ?? {},
@@ -2043,7 +2170,7 @@ const extractRawCallTags = (
   return {
     remainingText,
     calls,
-    hadCallTag: nonempty(xmlMatches) || nonempty(inlineMatches),
+    hadCallTag: dsml.hadDsml || nonempty(xmlMatches) || nonempty(inlineMatches),
   };
 };
 
