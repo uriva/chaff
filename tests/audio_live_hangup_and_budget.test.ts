@@ -378,3 +378,103 @@ Deno.test(
     );
   },
 );
+
+Deno.test(
+  "buildLiveContextUpdateMessage keeps 5th-index composio execution tool, omits undeclared secondary skills from prompt, and retains JSON hint on compacted schemaless object params",
+  () => {
+    const specTools = [
+      makeDummyTool("end_call", "Hang up the active voice call cleanly."),
+      makeDummyTool("send_dtmf_digits", "Send DTMF keypad tones."),
+      makeDummyTool("consult_origin_thread", "Consult origin thread."),
+      makeDummyTool("read_last_n_messages", "Read recent messages."),
+      makeDummyTool("list_active_conversations", "List active conversations."),
+      makeDummyTool("report_platform_bug", "Report platform bug."),
+      makeDummyTool("inspect_file", "Inspect file."),
+      makeDummyTool("search_past_history", "Search archived history."),
+      makeDummyTool("inspect_media_url", "Inspect media URL."),
+      makeDummyTool("read_scratch_file", "Read scratchpad file."),
+      makeDummyTool("clean_active_memory", "Clean active memory."),
+    ];
+    const executeComposioTool = tool({
+      name: "execute_composio_tool",
+      description:
+        "Execute a third-party integration tool by slug with JSON arguments matching its schema.",
+      parameters: z.object({
+        tool_slug: z.string().describe("Exact tool slug"),
+        arguments: z.record(z.string(), z.unknown()).describe(
+          "Key-value dictionary object of arguments",
+        ),
+        reason: z.string().optional().describe("Reason for execution"),
+      }),
+      handler: () => Promise.resolve("ok"),
+    });
+    const baseSkills = makeRealisticLargeSkillSet();
+    const skills: Skill[] = baseSkills.map((s) =>
+      s.name === "composio"
+        ? {
+          ...s,
+          tools: [
+            makeDummyTool("list_composio_connections"),
+            makeDummyTool("disconnect_composio_connection"),
+            makeDummyTool("list_composio_tools"),
+            makeDummyTool("inspect_composio_tool"),
+            executeComposioTool,
+            makeDummyTool("list_composio_triggers"),
+            makeDummyTool("create_composio_trigger"),
+            makeDummyTool("delete_composio_trigger"),
+          ],
+        }
+        : s
+    );
+
+    const collected = collectAllAudioTools(specTools, skills);
+    const includedNames = new Set(collected.map((t) => t.name));
+    const decls = toolsToDeclarations(collected)[0]?.functionDeclarations ?? [];
+    const basePrompt =
+      "You are a personal assistant for Alex (user@example.com).\n" +
+      "Standing operational preferences and notes: ".repeat(550);
+    const skillsPrompt = formatAudioSkillsPrompt(skills, includedNames);
+    const fullPrompt = `${
+      sanitizeAudioSystemPrompt(basePrompt)
+    }${skillsPrompt}`;
+
+    assertEquals(
+      skillsPrompt.includes("browser_fn_0"),
+      false,
+      "Expected undeclared secondary skill tools to be omitted from live audio prompt",
+    );
+
+    const ctxJson = buildLiveContextUpdateMessage({
+      systemInstruction: fullPrompt,
+      declarations: decls,
+      includeTools: true,
+    });
+    const byteLength = new TextEncoder().encode(ctxJson).length;
+    assert(
+      byteLength <= maxLiveSetupBytes,
+      `Expected contextUpdate byteLength ${byteLength} <= ${maxLiveSetupBytes}`,
+    );
+
+    const parsed = JSON.parse(ctxJson);
+    const finalDecls: Array<{
+      name: string;
+      parameters?: {
+        properties?: Record<string, { type?: string; description?: string }>;
+      };
+    }> = parsed.contextUpdate.tools.tools[0]?.functionDeclarations ?? [];
+    const execDecl = finalDecls.find((d) => d.name === "execute_composio_tool");
+    assert(
+      execDecl !== undefined,
+      `Expected execute_composio_tool to survive live budget fitting (kept ${finalDecls.length} tools)`,
+    );
+    const argsProp = execDecl.parameters?.properties?.arguments;
+    assertEquals(argsProp?.type, "string");
+    assert(
+      typeof argsProp?.description === "string" &&
+        argsProp.description.toLowerCase().includes("json"),
+      `Expected compacted schemaless object argument to retain a JSON hint, got: ${
+        JSON.stringify(argsProp)
+      }`,
+    );
+  },
+);

@@ -518,8 +518,12 @@ const reconnectMaxDelayMs = 8_000;
 const maxSkillInstructionChars = 800;
 const maxOtherSkillDescriptionChars = 120;
 
+export const liveAudioSilentToolUseInstruction =
+  "On a live voice call, do not narrate intermediate tool calls, steps, or retries out loud (this overrides any general preference to narrate actions). You may give at most one brief acknowledgment (a few words) when starting a lookup, then execute all follow-up tool calls silently without repeating 'checking...' or 'trying...' until you have the actual result or need input from the caller.";
+
 export const formatAudioSkillsPrompt = (
   skills?: AgentSpec["skills"],
+  includedToolNames?: Set<string>,
 ): string => {
   if (!skills || skills.length === 0) return "";
   const allSkills = skills ?? [];
@@ -529,9 +533,13 @@ export const formatAudioSkillsPrompt = (
   const primarySkills = primaryAudioSkillOrder
     .map((name) => skillMap.get(name))
     .filter((s): s is Skill => Boolean(s));
-  const otherSkills = allSkills.filter((s) =>
-    !primaryAudioSkillOrder.includes(s.name.replace(/@.*/, ""))
-  );
+  const otherSkills = allSkills.filter((s) => {
+    if (primaryAudioSkillOrder.includes(s.name.replace(/@.*/, ""))) {
+      return false;
+    }
+    if (!includedToolNames) return true;
+    return s.tools.some((t) => includedToolNames.has(t.name));
+  });
   const primarySection = primarySkills.length > 0
     ? "\n\nPrimary Skills and Instructions:\n" +
       primarySkills
@@ -547,7 +555,10 @@ export const formatAudioSkillsPrompt = (
     ? "\n\nOther Available Capabilities:\n" +
       otherSkills
         .map((s) => {
-          const tools = s.tools.map((t) => t.name).join(", ");
+          const visibleTools = includedToolNames
+            ? s.tools.filter((t) => includedToolNames.has(t.name))
+            : s.tools;
+          const tools = visibleTools.map((t) => t.name).join(", ");
           const desc = s.description.length > maxOtherSkillDescriptionChars
             ? `${s.description.slice(0, maxOtherSkillDescriptionChars)}...`
             : s.description;
@@ -691,15 +702,16 @@ export const collectAllAudioTools = (
 const buildAudioSystemPrompt = (
   spec: AgentSpec & { transport: { kind: "audio" } },
   historyPrompt: string,
+  includedToolNames?: Set<string>,
 ): string => {
-  const skillsPrompt = formatAudioSkillsPrompt(spec.skills);
+  const skillsPrompt = formatAudioSkillsPrompt(spec.skills, includedToolNames);
   const basePrompt = sanitizeAudioSystemPrompt(spec.prompt);
   const conversationTail = [spec.conversationContext, spec.turnContext]
     .filter((s): s is string => Boolean(s?.trim()))
     .map(sanitizeAudioSystemPrompt)
     .join("\n\n");
   const conversationSection = conversationTail ? `\n\n${conversationTail}` : "";
-  return `${basePrompt}${historyPrompt}${skillsPrompt}${conversationSection}\n\n${invisibleToolUseInstruction}\n\nIn this live audio session, if background noise or an irrelevant sound occurs and you have nothing to say, stay completely silent by replying with an empty string. Once the conversation language is established, stay strictly in that language throughout the call — telephone audio has narrow bandwidth, so never switch to an unrelated foreign language (such as German or Spanish) unless the caller explicitly asks you to switch languages.`;
+  return `${basePrompt}${historyPrompt}${skillsPrompt}${conversationSection}\n\n${invisibleToolUseInstruction}\n\n${liveAudioSilentToolUseInstruction}\n\nIn this live audio session, if background noise or an irrelevant sound occurs and you have nothing to say, stay completely silent by replying with an empty string. Once the conversation language is established, stay strictly in that language throughout the call — telephone audio has narrow bandwidth, so never switch to an unrelated foreign language (such as German or Spanish) unless the caller explicitly asks you to switch languages.`;
 };
 
 const mergeAudioSkills = (
@@ -786,9 +798,10 @@ const createSessionConfig = (
   });
   state.flushPendingUtterance = sessionHandler.flushPending;
   const allTools = collectAllAudioTools(spec.tools, spec.skills);
+  const includedToolNames = new Set(allTools.map((t) => t.name));
   return {
     apiKey: accessGeminiToken(),
-    prompt: buildAudioSystemPrompt(spec, historyPrompt),
+    prompt: buildAudioSystemPrompt(spec, historyPrompt, includedToolNames),
     voiceName: spec.transport.voiceName,
     tools: allTools,
     onDebug: (msg) => {
@@ -975,12 +988,17 @@ export const runAudioAgentLoop = async (
           }));
           typedSpec.skills = mergeAudioSkills(typedSpec.skills, boundExtra);
           if (!state.isReconnecting && state.session) {
+            const updatedTools = collectAllAudioTools(
+              typedSpec.tools,
+              typedSpec.skills,
+            );
             state.session.sendContextUpdate({
               systemInstruction: buildAudioSystemPrompt(
                 typedSpec,
                 historyPrompt,
+                new Set(updatedTools.map((t) => t.name)),
               ),
-              tools: collectAllAudioTools(typedSpec.tools, typedSpec.skills),
+              tools: updatedTools,
             });
             console.log(
               `[audio] applied ${boundExtra.length} deferred skills via sendContextUpdate`,

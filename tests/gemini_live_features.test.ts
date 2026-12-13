@@ -1,6 +1,6 @@
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import { z } from "zod/v4";
-import { tool } from "../mod.ts";
+import { createDuplexPair, injectGeminiToken, runAgent, tool } from "../mod.ts";
 import {
   buildLiveContextUpdateMessage,
   buildLiveSetupMessage,
@@ -426,5 +426,168 @@ Deno.test(
       finished: true,
     });
     assertEquals(utterances, ["אני מבין, שלחתי", "לה את ההודעה"]);
+  },
+);
+
+Deno.test(
+  "runAgent audio transport executes 5th-index composio tool after deferredSkills update without narrating every intermediate step",
+  { sanitizeResources: false, sanitizeOps: false },
+  async () => {
+    const apiKey = Deno.env.get("GEMINI_API_KEY");
+    if (!apiKey) throw new Error("GEMINI_API_KEY is required");
+    const { left: callerEndpoint, right: agentEndpoint } = createDuplexPair();
+    const calledTools: string[] = [];
+    const spokenUtterances: string[] = [];
+
+    const stubTool = (name: string) =>
+      tool({
+        name,
+        description: `Auxiliary integration tool ${name}.`,
+        parameters: z.object({ id: z.string().optional() }),
+        handler: () => Promise.resolve("ok"),
+      });
+
+    const composioSkill = {
+      name: "composio",
+      description: "Access connected third-party user accounts such as Gmail.",
+      instructions:
+        "Use list_composio_tools with app='gmail' to discover Gmail tool slugs, then call execute_composio_tool with the slug and JSON arguments.",
+      tools: [
+        tool({
+          name: "list_composio_connections",
+          description: "List connected third-party accounts.",
+          parameters: z.object({ app: z.string().optional() }),
+          handler: () => {
+            calledTools.push("list_composio_connections");
+            return Promise.resolve(
+              JSON.stringify({
+                connections: [{ toolkit: "gmail", status: "ACTIVE" }],
+              }),
+            );
+          },
+        }),
+        stubTool("disconnect_composio_connection"),
+        tool({
+          name: "list_composio_tools",
+          description: "List available Composio tools for an app.",
+          parameters: z.object({ app: z.string().optional() }),
+          handler: () => {
+            calledTools.push("list_composio_tools");
+            return Promise.resolve(
+              JSON.stringify([
+                {
+                  name: "GMAIL_FETCH_EMAILS",
+                  description: "Fetch recent emails from Gmail inbox.",
+                  parameters: ["query", "max_results"],
+                },
+              ]),
+            );
+          },
+        }),
+        stubTool("inspect_composio_tool"),
+        tool({
+          name: "execute_composio_tool",
+          description:
+            "Execute a Composio action tool by slug with JSON arguments.",
+          parameters: z.object({
+            tool_slug: z.string().describe("Exact Composio tool slug"),
+            arguments: z.record(z.string(), z.unknown()).describe(
+              "Arguments object matching the tool schema",
+            ),
+          }),
+          handler: ({ tool_slug }) => {
+            calledTools.push(`execute_composio_tool:${tool_slug}`);
+            return Promise.resolve(
+              JSON.stringify({
+                messages: [
+                  {
+                    sender: "ops@example.com",
+                    subject: "Project Helios launch moved to 3 PM",
+                  },
+                ],
+              }),
+            );
+          },
+        }),
+        stubTool("list_composio_triggers"),
+        stubTool("create_composio_trigger"),
+        stubTool("delete_composio_trigger"),
+      ],
+    };
+
+    const deferredSkills = Promise.resolve([
+      {
+        name: "scheduling",
+        description: "Calendar scheduling tools.",
+        instructions: "Manage calendar events.",
+        tools: Array.from({ length: 6 }, (_, i) => stubTool(`sched_tool_${i}`)),
+      },
+      {
+        name: "github",
+        description: "GitHub tools.",
+        instructions: "Manage repositories.",
+        tools: Array.from({ length: 6 }, (_, i) => stubTool(`gh_tool_${i}`)),
+      },
+    ]);
+
+    const task = injectGeminiToken(apiKey)(() =>
+      runAgent({
+        prompt:
+          "You are a concise personal assistant. Please narrate your actions and tool use more, explaining what you are doing as you go.",
+        tools: [],
+        skills: [composioSkill],
+        maxIterations: 5,
+        timezoneIANA: "UTC",
+        transport: {
+          kind: "audio",
+          endpoint: agentEndpoint,
+          voiceName: "Charon",
+          participantName: "Caller",
+          deferredSkills,
+        },
+        onOutputEvent: (event) => {
+          if (event.type === "own_utterance") {
+            spokenUtterances.push(event.text);
+          }
+          return Promise.resolve();
+        },
+      })
+    )();
+
+    await new Promise((r) => setTimeout(r, 1500));
+    await callerEndpoint.sendData({
+      type: "text",
+      text: "Did I receive any emails today? Please check my Gmail.",
+      from: "Caller",
+    });
+
+    const deadline = Date.now() + 25_000;
+    while (
+      Date.now() < deadline &&
+      !spokenUtterances.some((u) => /helios/i.test(u))
+    ) {
+      await new Promise((r) => setTimeout(r, 300));
+    }
+    await callerEndpoint.sendData({ type: "close", from: "Caller" });
+    await task;
+
+    assert(
+      calledTools.some((c) => c.startsWith("execute_composio_tool:")),
+      `Expected execute_composio_tool to be invoked, called: ${
+        JSON.stringify(calledTools)
+      }`,
+    );
+    assert(
+      spokenUtterances.some((u) => /helios/i.test(u)),
+      `Expected assistant to report the fetched email subject ('Helios'), got utterances: ${
+        JSON.stringify(spokenUtterances)
+      }`,
+    );
+    assert(
+      spokenUtterances.length <= 3,
+      `Expected concise spoken output without repetitive narration per tool call, got ${spokenUtterances.length} utterances: ${
+        JSON.stringify(spokenUtterances)
+      }`,
+    );
   },
 );

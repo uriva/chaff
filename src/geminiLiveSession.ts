@@ -86,6 +86,10 @@ const mergeTranscript = (current: string, incoming: string) => {
   return `${current}${incoming}`;
 };
 
+const schemalessObjectJsonHint = "JSON object string";
+const schemalessObjectFullHint =
+  '(Pass as a JSON-encoded object string, e.g. \'{"key":"value"}\')';
+
 const rewriteSchemalessObjectProperty = (
   prop: Record<string, unknown>,
 ): Record<string, unknown> => {
@@ -99,8 +103,7 @@ const rewriteSchemalessObjectProperty = (
       : "";
     return {
       type: "string",
-      description:
-        `${desc}(Pass as a JSON-encoded object string, e.g. '{"key":"value"}')`,
+      description: `${desc}${schemalessObjectFullHint}`,
     };
   }
   if (props && typeof props === "object") {
@@ -216,6 +219,7 @@ export type AudioSession = {
 
 export const maxLiveSetupBytes = 65_000;
 const maxCompactToolDescriptionChars = 200;
+const maxUltraCompactToolDescriptionChars = 90;
 const minDeclarationsBeforeTrimmingPrompt = 36;
 const minPromptCharsBeforePoppingTools = 16_000;
 const maxPreservedPromptTailChars = 22_000;
@@ -226,22 +230,42 @@ const stripSchemaDescriptions = (value: unknown): unknown => {
   return Object.fromEntries(
     Object.entries(value)
       .filter(([key, val]) =>
-        !(key === "description" && typeof val === "string")
+        !(
+          key === "description" &&
+          typeof val === "string" &&
+          !val.includes(schemalessObjectFullHint) &&
+          val !== schemalessObjectJsonHint
+        )
       )
-      .map(([key, val]) => [key, stripSchemaDescriptions(val)]),
+      .map(([key, val]) => [
+        key,
+        key === "description" &&
+          typeof val === "string" &&
+          (val.includes(schemalessObjectFullHint) ||
+            val === schemalessObjectJsonHint)
+          ? schemalessObjectJsonHint
+          : stripSchemaDescriptions(val),
+      ]),
   );
 };
 
-const compactDeclaration = (
-  decl: LiveFunctionDeclaration,
-): LiveFunctionDeclaration => ({
-  ...decl,
-  description: decl.description.slice(0, maxCompactToolDescriptionChars),
-  parameters: stripSchemaDescriptions(decl.parameters) as Record<
-    string,
-    unknown
-  >,
-});
+const compactDeclarationWithLimit =
+  (maxDescriptionChars: number) =>
+  (decl: LiveFunctionDeclaration): LiveFunctionDeclaration => ({
+    ...decl,
+    description: decl.description.slice(0, maxDescriptionChars),
+    parameters: stripSchemaDescriptions(decl.parameters) as Record<
+      string,
+      unknown
+    >,
+  });
+
+const compactDeclaration = compactDeclarationWithLimit(
+  maxCompactToolDescriptionChars,
+);
+const ultraCompactDeclaration = compactDeclarationWithLimit(
+  maxUltraCompactToolDescriptionChars,
+);
 
 const trimPromptPreservingTail = (
   text: string,
@@ -278,6 +302,12 @@ const fitPromptAndDeclarationsToBudget = (
 
   if (byteLength > maxBytes && currentDecls.length > 0) {
     currentDecls = currentDecls.map(compactDeclaration);
+    serialized = buildJson(currentPrompt, currentDecls);
+    byteLength = utf8ByteLength(serialized);
+  }
+
+  if (byteLength > maxBytes && currentDecls.length > 0) {
+    currentDecls = currentDecls.map(ultraCompactDeclaration);
     serialized = buildJson(currentPrompt, currentDecls);
     byteLength = utf8ByteLength(serialized);
   }
