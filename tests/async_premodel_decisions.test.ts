@@ -1010,3 +1010,159 @@ Deno.test(
     );
   },
 );
+
+Deno.test(
+  "auto-unlearn retains normal-sized recently used skills across immediate follow-up turn and only evicts after minAutoUnlearnTurnGap turns",
+  async () => {
+    const lowScoreDecisionCaller = (
+      _state: unknown,
+      // deno-lint-ignore no-explicit-any
+      questions: Record<string, any>,
+    ) =>
+      Promise.resolve(
+        Object.fromEntries(
+          Object.keys(questions).map((key) => [
+            key,
+            key === "requires_flash"
+              ? { type: "choice" as const, choice: "lite" }
+              : { type: "noul" as const, noul: 0.05 },
+          ]),
+        ),
+      );
+
+    // 1 user turn after learning a normal-sized skill: must NOT auto-unlearn mid-flow
+    const recentTurnHistory: HistoryEvent[] = [
+      participantUtteranceTurn({ name: "user", text: "Start setup." }),
+      {
+        ...toolUseTurn({
+          name: "learn_skill",
+          args: { skillName: "data_exporter" },
+        }),
+        id: "learn-recent-1",
+      },
+      toolResultTurn({
+        toolCallId: "learn-recent-1",
+        result: 'Skill "data_exporter" learned successfully.',
+      }),
+      ownUtteranceTurn("Which mode do you prefer?"),
+      participantUtteranceTurn({ name: "user", text: "Mode A." }),
+    ];
+
+    await pipe(
+      injectDecisionModel(lowScoreDecisionCaller),
+      injectCallModel(() =>
+        Promise.resolve([ownUtteranceTurn("Open the screen and reply Ready.")])
+      ),
+      inMemoryDeps(recentTurnHistory),
+    )(() =>
+      runAgent({
+        provider: "anthropic",
+        maxIterations: 3,
+        tools: [],
+        skills: [sampleSkill],
+        prompt: "You are an assistant.",
+        timezoneIANA: "UTC",
+      })
+    )();
+    await delay(30);
+
+    const recentUnlearns = recentTurnHistory.filter(
+      (e) => e.type === "tool_call" && e.id.startsWith("auto-unlearn-"),
+    );
+    assertEquals(
+      recentUnlearns.length,
+      0,
+      `Recently active skill must not be auto-unlearned after 1 user turn. Found: ${
+        JSON.stringify(recentUnlearns)
+      }`,
+    );
+
+    // 2 user turns after learning without using the skill: auto-unlearn is allowed
+    const staleTurnHistory: HistoryEvent[] = [
+      ...recentTurnHistory,
+      ownUtteranceTurn("Open the screen and reply Ready."),
+      participantUtteranceTurn({
+        name: "user",
+        text: "Actually never mind, tell me a joke instead.",
+      }),
+    ];
+
+    await pipe(
+      injectDecisionModel(lowScoreDecisionCaller),
+      injectCallModel(() =>
+        Promise.resolve([ownUtteranceTurn("Here is one!")])
+      ),
+      inMemoryDeps(staleTurnHistory),
+    )(() =>
+      runAgent({
+        provider: "anthropic",
+        maxIterations: 3,
+        tools: [],
+        skills: [sampleSkill],
+        prompt: "You are an assistant.",
+        timezoneIANA: "UTC",
+      })
+    )();
+    await delay(30);
+
+    const staleUnlearns = staleTurnHistory.filter(
+      (e) => e.type === "tool_call" && e.id.startsWith("auto-unlearn-"),
+    );
+    assertEquals(
+      staleUnlearns.length,
+      1,
+      "Stale normal-sized skill should auto-unlearn once 2+ user turns have passed without use",
+    );
+  },
+);
+
+Deno.test(
+  "auto-learn ignores borderline scores below 0.75 to avoid speculative unused skill loads",
+  async () => {
+    const borderlineHistory: HistoryEvent[] = [
+      participantUtteranceTurn({ name: "user", text: "What is this?" }),
+    ];
+    const borderlineCaller = (
+      _state: unknown,
+      // deno-lint-ignore no-explicit-any
+      questions: Record<string, any>,
+    ) =>
+      Promise.resolve(
+        Object.fromEntries(
+          Object.keys(questions).map((key) => [
+            key,
+            key === "requires_flash"
+              ? { type: "choice" as const, choice: "lite" }
+              : { type: "noul" as const, noul: 0.65 },
+          ]),
+        ),
+      );
+
+    await pipe(
+      injectDecisionModel(borderlineCaller),
+      injectCallModel(() =>
+        Promise.resolve([ownUtteranceTurn("Just a brief status update.")])
+      ),
+      inMemoryDeps(borderlineHistory),
+    )(() =>
+      runAgent({
+        provider: "anthropic",
+        maxIterations: 3,
+        tools: [],
+        skills: [sampleSkill],
+        prompt: "You are an assistant.",
+        timezoneIANA: "UTC",
+      })
+    )();
+    await delay(30);
+
+    const autoLearns = borderlineHistory.filter(
+      (e) => e.type === "tool_call" && e.id.startsWith("auto-learn-"),
+    );
+    assertEquals(
+      autoLearns.length,
+      0,
+      "Borderline decision score (0.65) must not speculatively pre-learn an unneeded skill",
+    );
+  },
+);

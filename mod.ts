@@ -268,6 +268,8 @@ export {
   maxToolOutputChars,
   maxUtteranceChars,
   type MediaAttachment,
+  minAutoUnlearnTurnGap,
+  missingTerminalToolCorrectionText,
   noResponseTag,
   normalizeHistoryForModel,
   omittedToolMediaNoticePrefix,

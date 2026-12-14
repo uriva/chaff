@@ -3956,6 +3956,8 @@ const currentRequestExecutedWorkflowTools = (
 ): boolean => currentRequestExecutedWorkflowToolNames(history).size > 0;
 
 export const idleSkillTurnWindow = 4;
+export const minAutoUnlearnTurnGap = 2;
+export const largeSkillAutoUnlearnTokenThreshold = 5_000;
 export const idleSkillGapMs = defaultSegmentGapMs;
 
 const isSkillActivityEvent =
@@ -3965,6 +3967,26 @@ const isSkillActivityEvent =
     return skillNameFromToolCall(e) === skillKey ||
       bareToolNames.has(e.name.toLowerCase());
   };
+
+const lastSkillActivityIndex = (
+  history: HistoryEvent[],
+  skill: Skill,
+): number => {
+  const skillKey = skill.name.toLowerCase();
+  const bareToolNames = new Set(
+    skill.tools.map((t) => stripSkillPrefix(skill.name, t.name).toLowerCase()),
+  );
+  return history.findLastIndex(isSkillActivityEvent(skillKey, bareToolNames));
+};
+
+const userTurnsSinceLastSkillActivity = (
+  history: HistoryEvent[],
+  lastActivityIndex: number,
+): number =>
+  history
+    .slice(lastActivityIndex + 1)
+    .filter((e) => e.type === "participant_utterance")
+    .length;
 
 const findIdleActiveSkills = (
   history: HistoryEvent[],
@@ -3984,23 +4006,17 @@ const findIdleActiveSkills = (
     if (skillUsedInCurrentRequest(history, skill)) return false;
     if (skillUnlearnSkipReason(history, skill.name, skills)) return false;
 
-    const bareToolNames = new Set(
-      skill.tools.map((t) =>
-        stripSkillPrefix(skill.name, t.name).toLowerCase()
-      ),
-    );
-    const lastActivityIndex = history.findLastIndex(
-      isSkillActivityEvent(skillKey, bareToolNames),
-    );
+    const lastActivityIndex = lastSkillActivityIndex(history, skill);
     if (lastActivityIndex === -1 || lastActivityIndex >= lastUserIndex) {
       return false;
     }
 
-    const userTurnsSinceLastUse = history
-      .slice(lastActivityIndex + 1)
-      .filter((e) => e.type === "participant_utterance")
-      .length;
-    if (userTurnsSinceLastUse >= idleSkillTurnWindow) return true;
+    if (
+      userTurnsSinceLastSkillActivity(history, lastActivityIndex) >=
+        idleSkillTurnWindow
+    ) {
+      return true;
+    }
 
     return lastUserTimestamp - history[lastActivityIndex].timestamp >=
       idleSkillGapMs;
@@ -4107,11 +4123,24 @@ const emitPendingUnlearnEvents = async (
       ) {
         return false;
       }
-      if (warmCache && billedHistoryTokens >= warmCacheMinTokens) {
-        const skillTokens = Math.ceil(
-          formatActiveSkillsPrompt([skill], true).length / 4,
-        );
-        if (skillTokens < billedHistoryTokens * 0.5) return false;
+      const skillTokens = Math.ceil(
+        formatActiveSkillsPrompt([skill], true).length / 4,
+      );
+      const lastActivityIndex = lastSkillActivityIndex(history, skill);
+      if (
+        lastActivityIndex !== -1 &&
+        skillTokens < largeSkillAutoUnlearnTokenThreshold &&
+        userTurnsSinceLastSkillActivity(history, lastActivityIndex) <
+          minAutoUnlearnTurnGap
+      ) {
+        return false;
+      }
+      if (
+        warmCache &&
+        billedHistoryTokens >= warmCacheMinTokens &&
+        skillTokens < billedHistoryTokens * 0.5
+      ) {
+        return false;
       }
       return true;
     },
@@ -4376,6 +4405,12 @@ export type AgentSpec = AgentInputs & {
   // Skip scheduling background history compaction on budget force-stop when an
   // outer harness immediately resumes with a continuation slice on warm cache.
   skipCompactionOnForcedStop?: boolean;
+  // Require calling a specific completion tool (e.g. "end_thread_with_result")
+  // before ending a step with 0 tool calls when `shouldEnforce` holds.
+  requiredTerminalTool?: {
+    name: string;
+    shouldEnforce?: () => Promise<boolean> | boolean;
+  };
 };
 
 const hasEmojiFlood = (events: HistoryEvent[]) =>
@@ -4391,6 +4426,11 @@ const maxRepetitionFloodRetries = 3;
 const maxTruncationRetries = 2;
 
 const maxDoNothingRetries = 2;
+
+const maxTerminalToolRetries = 1;
+
+export const missingTerminalToolCorrectionText = (toolName: string): string =>
+  `[SYSTEM NOTICE]: You ended your step without calling "${toolName}" or any other tool. If work remains (for example after loading a skill or reading command output), call the needed tools now. Otherwise, call "${toolName}" with your concise final result.`;
 
 export const unansweredUserCorrectionText =
   "[SYSTEM NOTICE]: The user is waiting for a response to their message, but you have not yet sent a reply or taken action. Please proceed to answer the user's request or take the next required action now.";
@@ -4812,6 +4852,7 @@ export const runAbstractAgent = (
       doNothing: 0,
       unbackedAction: 0,
       disabledToolCall: 0,
+      terminalTool: 0,
     };
     let pendingToUnlearn: Skill[] = [];
     let hasTriggeredPreModelDecisions = false;
@@ -5128,6 +5169,33 @@ export const runAbstractAgent = (
           scheduleHistoryCompaction(spec, await getHistory());
           return;
         }
+      }
+
+      if (
+        spec.requiredTerminalTool &&
+        !toolsDisabledForIter &&
+        !hasPendingDeferredToolResult(normalizedHistory) &&
+        !emitReady.some((ev) => ev.type === "tool_call") &&
+        emitReady.some((ev) =>
+          ev.type === "own_utterance" || ev.type === "do_nothing"
+        ) &&
+        !modelResponse.some(isSafetyBlockUtterance) &&
+        retryCounts.terminalTool < maxTerminalToolRetries &&
+        (spec.requiredTerminalTool.shouldEnforce
+          ? await spec.requiredTerminalTool.shouldEnforce()
+          : true)
+      ) {
+        retryCounts.terminalTool++;
+        console.warn(
+          `[terminal-tool-gate] model ended step without calling "${spec.requiredTerminalTool.name}" or any tool (attempt ${retryCounts.terminalTool}/${maxTerminalToolRetries}); retrying with correctional thought`,
+        );
+        ephemeralHistory = [
+          ...ephemeralHistory,
+          ownThoughtTurn(
+            missingTerminalToolCorrectionText(spec.requiredTerminalTool.name),
+          ),
+        ];
+        continue;
       }
 
       // Process what needs to be emitted

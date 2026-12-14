@@ -1034,7 +1034,7 @@ export const decideSkillsWithDecisionModel = async (
       {
         type: "noul" as const,
         instructions:
-          `Does THIS conversation directly require loading the '${s.name}' skill (${s.description}) on this turn? Answer NO if available_top_level_tools already covers this turn or if agent_role instructs delegating this work to a background child thread instead of running it here.`,
+          `Does THIS conversation directly require calling a tool from the '${s.name}' skill (${s.description}) on this turn? Answer NO if available_top_level_tools already covers this turn, if the assistant can answer in plain text without calling a tool from '${s.name}' (e.g. greetings, clarifications, or confirmations), or if agent_role instructs delegating this work to a background child thread instead of running it here.`,
       },
     ]),
     ...unlearnCandidates.map((s) => [
@@ -1042,7 +1042,7 @@ export const decideSkillsWithDecisionModel = async (
       {
         type: "noul" as const,
         instructions:
-          `Could answering this turn, looking up facts, or continuing this conversation require or benefit from the '${s.name}' skill (${s.description})?`,
+          `Could answering this turn, looking up facts, or continuing this conversation require or benefit from the '${s.name}' skill (${s.description})? Answer YES if the conversation is still in an active workflow, onboarding/setup flow, or topic where '${s.name}' is likely to be needed on the next reply.`,
       },
     ]),
   ]);
@@ -1057,7 +1057,7 @@ export const decideSkillsWithDecisionModel = async (
     );
 
     const candidateToLearn = inactiveSkills
-      .filter((s) => (scores[s.name] ?? 0) >= 0.60)
+      .filter((s) => (scores[s.name] ?? 0) >= 0.75)
       .sort((a, b) => (scores[b.name] ?? 0) - (scores[a.name] ?? 0));
 
     const toLearn = candidateToLearn.length > 0
