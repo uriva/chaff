@@ -26,13 +26,16 @@ const makeBigBlob = () => {
   return filler.join("\n");
 };
 
-const makeScratchPad = (store: Map<string, string>): ToolOutputScratchPad => ({
+const makeScratchPad = (
+  store: Map<string, string>,
+  threshold = 2000,
+): ToolOutputScratchPad => ({
   set: (id, content) => {
     store.set(id, content);
     return Promise.resolve();
   },
   get: (id) => Promise.resolve(store.get(id)),
-  threshold: 2000,
+  threshold,
 });
 
 const dumpLogsTool = {
@@ -978,5 +981,217 @@ Deno.test(
     );
     const failed = JSON.stringify({ ok: false, result: "should stay json" });
     assertEquals(unwrapToolPayload(failed), failed);
+  },
+);
+
+Deno.test(
+  "ToolReturn scratchContent stores exact raw bytes without wrapper footers or line collapsing on spill",
+  async () => {
+    const store = new Map<string, string>();
+    const scratchPad = makeScratchPad(store, 600);
+
+    const exactFile = [
+      "# Report",
+      "",
+      "",
+      "```ts",
+      "const fn = () => {",
+      "  if (true) {",
+      "    return 1;",
+      "  }",
+      "}",
+      "}",
+      "```",
+      ...Array.from(
+        { length: 40 },
+        (_, i) => `Section ${i + 1}: ${"content ".repeat(6)}`,
+      ),
+      "Final exact line without footer.",
+    ].join("\n") + "\n";
+    const footer = "\n\n[EOF — 52 total lines]";
+
+    const readFileTool = {
+      name: "read_doc",
+      description: "Read a file",
+      parameters: z.object({ path: z.string() }),
+      handler: () =>
+        Promise.resolve({
+          result: exactFile + footer,
+          scratchContent: exactFile,
+        }),
+    };
+
+    let forwardedContent = "";
+    const commitTool = {
+      name: "commit_doc",
+      description: "Commit a document",
+      parameters: z.object({ content: z.string() }),
+      handler: ({ content }: { content: string }) => {
+        forwardedContent = content;
+        return Promise.resolve("committed");
+      },
+    };
+
+    let callCount = 0;
+    let spilledResult = "";
+    const mockHistory: HistoryEvent[] = [
+      participantUtteranceTurn({ name: "user", text: "Read and commit" }),
+    ];
+
+    await injectCallModel((events) => {
+      callCount++;
+      if (callCount === 1) {
+        return Promise.resolve([{
+          type: "tool_call" as const,
+          isOwn: true as const,
+          name: "read_doc",
+          parameters: { path: "/doc.md" },
+          id: "call-read-raw",
+          timestamp: Date.now(),
+        }]);
+      }
+      if (callCount === 2) {
+        const res = events.find((e) =>
+          e.type === "tool_result" && e.toolCallId === "call-read-raw"
+        ) as Extract<HistoryEvent, { type: "tool_result" }> | undefined;
+        spilledResult = res?.result ?? "";
+        return Promise.resolve([{
+          type: "tool_call" as const,
+          isOwn: true as const,
+          name: "commit_doc",
+          parameters: { content: "SCRATCH:call-read-raw" },
+          id: "call-commit-raw",
+          timestamp: Date.now(),
+        }]);
+      }
+      return Promise.resolve([{
+        type: "own_utterance" as const,
+        isOwn: true as const,
+        text: "Done.",
+        id: "done-raw",
+        timestamp: Date.now(),
+      }]);
+    })(async () => {
+      await agentDeps(mockHistory)(runAgent)({
+        provider: "moonshot",
+        maxIterations: 5,
+        prompt: "Read and commit.",
+        timezoneIANA: "UTC",
+        tools: [readFileTool, commitTool],
+        toolOutputScratchPad: scratchPad,
+      });
+    })();
+
+    assert(
+      spilledResult.length <= 600,
+      `Spilled preview must stay within threshold (600), got ${spilledResult.length}`,
+    );
+    assert(
+      spilledResult.includes("[EOF — 52 total lines]"),
+      `Spilled preview should retain display footer, got: ${spilledResult}`,
+    );
+    assertEquals(store.get("call-read-raw"), exactFile);
+    assertEquals(forwardedContent, exactFile);
+    assert(
+      !forwardedContent.includes("[EOF"),
+      "Forwarded scratch content must not include EOF footer",
+    );
+    assert(
+      !forwardedContent.includes("(repeated"),
+      "Forwarded scratch content must not collapse repeated lines",
+    );
+  },
+);
+
+Deno.test(
+  "ToolReturn spillToScratch stages below-threshold raw content for SCRATCH: forwarding without footer pollution",
+  async () => {
+    const store = new Map<string, string>();
+    const scratchPad = makeScratchPad(store, 20_000);
+
+    const exactFile = [
+      "# Medium Doc",
+      ...Array.from({ length: 80 }, (_, i) => `Line ${i + 1}: some text`),
+    ].join("\n") + "\n";
+
+    const readFileTool = {
+      name: "read_medium",
+      description: "Read medium file",
+      parameters: z.object({ path: z.string() }),
+      handler: () =>
+        Promise.resolve({
+          result: exactFile + "\n\n[EOF — 81 total lines]",
+          scratchContent: exactFile,
+          spillToScratch: true,
+        }),
+    };
+
+    let forwardedContent = "";
+    const commitTool = {
+      name: "commit_doc",
+      description: "Commit a document",
+      parameters: z.object({ content: z.string() }),
+      handler: ({ content }: { content: string }) => {
+        forwardedContent = content;
+        return Promise.resolve("committed");
+      },
+    };
+
+    let callCount = 0;
+    let readResult = "";
+    const mockHistory: HistoryEvent[] = [
+      participantUtteranceTurn({ name: "user", text: "Read and commit" }),
+    ];
+
+    await injectCallModel((events) => {
+      callCount++;
+      if (callCount === 1) {
+        return Promise.resolve([{
+          type: "tool_call" as const,
+          isOwn: true as const,
+          name: "read_medium",
+          parameters: { path: "/medium.md" },
+          id: "call-read-medium",
+          timestamp: Date.now(),
+        }]);
+      }
+      if (callCount === 2) {
+        const res = events.find((e) =>
+          e.type === "tool_result" && e.toolCallId === "call-read-medium"
+        ) as Extract<HistoryEvent, { type: "tool_result" }> | undefined;
+        readResult = res?.result ?? "";
+        return Promise.resolve([{
+          type: "tool_call" as const,
+          isOwn: true as const,
+          name: "commit_doc",
+          parameters: { content: "SCRATCH:call-read-medium" },
+          id: "call-commit-medium",
+          timestamp: Date.now(),
+        }]);
+      }
+      return Promise.resolve([{
+        type: "own_utterance" as const,
+        isOwn: true as const,
+        text: "Done.",
+        id: "done-medium",
+        timestamp: Date.now(),
+      }]);
+    })(async () => {
+      await agentDeps(mockHistory)(runAgent)({
+        provider: "moonshot",
+        maxIterations: 5,
+        prompt: "Read and commit.",
+        timezoneIANA: "UTC",
+        tools: [readFileTool, commitTool],
+        toolOutputScratchPad: scratchPad,
+      });
+    })();
+
+    assert(
+      readResult.includes("SCRATCH:call-read-medium"),
+      `Expected saved scratch hint in result, got: ${readResult}`,
+    );
+    assertEquals(store.get("call-read-medium"), exactFile);
+    assertEquals(forwardedContent, exactFile);
   },
 );

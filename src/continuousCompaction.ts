@@ -5,6 +5,7 @@ import {
   maxToolOutputChars,
   readScratchFileToolName,
   runCommandToolName,
+  scratchPadSavedMarker,
   unlearnSkillToolName,
 } from "./agent.ts";
 import { groupToolCallPairs } from "./compaction.ts";
@@ -45,7 +46,9 @@ const isCompactedToolResult = (text: string | undefined): boolean =>
     text.includes("Memory TLDR:"));
 
 const isSpillNotice = (text: string | undefined): boolean =>
-  typeof text === "string" && text.includes("[Tool output was truncated");
+  typeof text === "string" &&
+  (text.includes("[Tool output was truncated") ||
+    text.includes(scratchPadSavedMarker));
 
 const isObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null;

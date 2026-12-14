@@ -118,6 +118,8 @@ const mediaAttachmentSchema: z.ZodType<MediaAttachment> = z.union([
 
 export type ToolReturn = {
   result: string;
+  scratchContent?: string;
+  spillToScratch?: boolean;
   attachments?: MediaAttachment[];
   terminal?: boolean;
   answersUser?: boolean;
@@ -262,6 +264,8 @@ const truncateScratchLine = (line: string, lineNumber: number): string =>
     }… [line ${lineNumber} truncated at char ${maxScratchLineChars} of ${line.length}; pass startLine=${lineNumber}, charOffset=${maxScratchLineChars} or grep to read more]`
     : line;
 
+export const scratchPadSavedMarker = "[Raw content saved to scratch pad";
+
 const scratchPadSpillNotice = (
   id: string,
   totalLines: number,
@@ -271,6 +275,24 @@ const scratchPadSpillNotice = (
   `\n\n[Tool output was truncated (${totalChars} chars, ${totalLines} lines total). If you need more of the content or want to search through it, you can call ${readScratchFileToolName}({id: "${id}", startLine: ${
     previewLines + 1
   }}) or use its 'grep' parameter.]`;
+
+const scratchPadSavedNotice = (
+  id: string,
+  totalLines: number,
+  totalChars: number,
+): string =>
+  `\n\n${scratchPadSavedMarker} "${id}" (${totalChars} chars, ${totalLines} lines). Pass "SCRATCH:${id}" to any tool argument to forward the exact content without retyping.]`;
+
+const splitDisplayWrapper = (
+  displayText: string,
+  scratchText: string,
+): { head: string; tail: string } => {
+  const idx = scratchText.length > 0 ? displayText.indexOf(scratchText) : -1;
+  return idx === -1 ? { head: "", tail: "" } : {
+    head: displayText.slice(0, idx),
+    tail: displayText.slice(idx + scratchText.length),
+  };
+};
 
 const sliceFirstChunk = (
   content: string,
@@ -290,6 +312,7 @@ const formatSpilledToolResult = (
   toolCallId: string,
   rawText: string,
   threshold: number,
+  suffix = "",
 ): string => {
   const totalLines = countLines(rawText);
   const maxNoticeLen = scratchPadSpillNotice(
@@ -298,10 +321,19 @@ const formatSpilledToolResult = (
     rawText.length,
     totalLines + 1,
   ).length;
-  const previewBudget = Math.max(0, threshold - prefix.length - maxNoticeLen);
+  const previewBudget = Math.max(
+    0,
+    threshold - prefix.length - maxNoticeLen - suffix.length,
+  );
   const { preview, previewLines } = sliceFirstChunk(rawText, previewBudget);
   return prefix + preview +
-    scratchPadSpillNotice(toolCallId, totalLines, rawText.length, previewLines);
+    scratchPadSpillNotice(
+      toolCallId,
+      totalLines,
+      rawText.length,
+      previewLines,
+    ) +
+    suffix;
 };
 
 const scratchPadReadHeader = (
@@ -607,6 +639,8 @@ const toolReturnSchema: z.ZodType<string | ToolReturn> = z.union([
   z.string(),
   z.object({
     result: z.string(),
+    scratchContent: z.string().optional(),
+    spillToScratch: z.boolean().optional(),
     attachments: z.array(mediaAttachmentSchema).optional(),
     terminal: z.boolean().optional(),
     answersUser: z.boolean().optional(),
@@ -1610,7 +1644,16 @@ async <T extends ZodType>(fc: FunctionCall): Promise<
   const rawOutput = typeof validated === "string"
     ? validated
     : validated.result;
-  const rawText = sanitizeToolOutput(unwrapToolPayload(rawOutput));
+  const explicitScratch = typeof validated === "string"
+    ? undefined
+    : validated.scratchContent;
+  const forceSpill = typeof validated === "string"
+    ? false
+    : validated.spillToScratch === true;
+  const rawText = explicitScratch !== undefined
+    ? rawOutput
+    : sanitizeToolOutput(unwrapToolPayload(rawOutput));
+  const scratchText = explicitScratch !== undefined ? explicitScratch : rawText;
   const attachments = typeof validated === "string"
     ? undefined
     : validated.attachments;
@@ -1620,16 +1663,45 @@ async <T extends ZodType>(fc: FunctionCall): Promise<
     ...(validated.acknowledgesUser ? { acknowledgesUser: true } : {}),
   };
   const threshold = scratchPad?.threshold ?? defaultScratchPadThreshold;
-  const shouldSpill = scratchPad !== undefined &&
+  const canSpill = scratchPad !== undefined &&
     name !== readScratchFileToolName &&
     name !== learnSkillToolName &&
-    toolCallId !== undefined &&
-    rawText.length > threshold;
+    toolCallId !== undefined;
+  const savedNotice = forceSpill && scratchText.length > 0 && toolCallId
+    ? scratchPadSavedNotice(
+      toolCallId,
+      countLines(scratchText),
+      scratchText.length,
+    )
+    : "";
+  const shouldSpill = canSpill && (
+    rawText.length > threshold ||
+    (forceSpill &&
+      prefix.length + rawText.length + savedNotice.length > threshold)
+  );
   if (shouldSpill) {
-    await scratchPad.set(toolCallId, rawText);
+    await scratchPad.set(toolCallId, scratchText);
+    const { head, tail } = explicitScratch !== undefined
+      ? splitDisplayWrapper(rawText, scratchText)
+      : { head: "", tail: "" };
     return {
       toolCallId,
-      result: formatSpilledToolResult(prefix, toolCallId, rawText, threshold),
+      result: formatSpilledToolResult(
+        prefix + head,
+        toolCallId,
+        scratchText,
+        threshold,
+        tail,
+      ),
+      attachments,
+      ...terminalFlags,
+    };
+  }
+  if (canSpill && forceSpill && scratchText.length > 0) {
+    await scratchPad.set(toolCallId, scratchText);
+    return {
+      toolCallId,
+      result: prefix + truncateToolOutput(rawText) + savedNotice,
       attachments,
       ...terminalFlags,
     };

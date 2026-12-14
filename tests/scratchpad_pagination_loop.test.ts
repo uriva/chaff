@@ -7,6 +7,7 @@ import {
   ownUtteranceTurn,
   participantUtteranceTurn,
   readScratchFileToolName,
+  scratchPadSavedMarker,
   type Tool,
   type ToolOutputScratchPad,
 } from "../src/agent.ts";
@@ -144,6 +145,41 @@ Deno.test(
       (projectedSpilledResult as Extract<HistoryEvent, { type: "tool_result" }>)
         .result,
       'read_scratch_file` with the ID: "spilled-tool-call-1"',
+    );
+
+    // 4. Saved raw-content scratchpad entry must not be overwritten with display footers on compaction
+    const rawSaved = Array.from({ length: 60 }, (_, i) => `Raw line ${i + 1}`)
+      .join("\n") + "\n";
+    scratchStore.set("saved-raw-call-1", rawSaved);
+    const savedHistory: HistoryEvent[] = [
+      participantUtteranceTurn({ name: "user", text: "Read and proceed" }),
+      {
+        id: "saved-raw-call-1",
+        type: "tool_call",
+        name: "read_file",
+        parameters: { path: "/doc.md" },
+        isOwn: true,
+        timestamp: Date.now() - 40_000,
+      },
+      {
+        id: "saved-raw-res-1",
+        type: "tool_result",
+        toolCallId: "saved-raw-call-1",
+        result:
+          `${rawSaved}\n\n[EOF — 60 total lines]\n\n${scratchPadSavedMarker} "saved-raw-call-1" (${rawSaved.length} chars, 60 lines). Pass "SCRATCH:saved-raw-call-1" to any tool argument to forward the exact content without retyping.]`,
+        isOwn: true,
+        timestamp: Date.now() - 39_000,
+      },
+      ...history.slice(4),
+    ];
+    await compactToolResultsInMemory(savedHistory, {
+      setScratch: (id, content) => scratchPad.set(id, content),
+      generateTLDR: () => Promise.resolve("Read /doc.md."),
+    });
+    assertEquals(
+      scratchStore.get("saved-raw-call-1"),
+      rawSaved,
+      "Saved raw scratchpad entry must not be overwritten with wrapped display output on compaction",
     );
   },
 );
