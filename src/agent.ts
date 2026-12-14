@@ -1442,7 +1442,18 @@ async <T extends ZodType>(fc: FunctionCall): Promise<
   const directMatchByName: Tool<T> | undefined = actions.find((
     { name: n },
   ) => n === normalizedName || n === bareName);
-  const embeddedCommand = !directMatchByName &&
+  const slashSkillCall = !directMatchByName &&
+    (normalizedName.includes("/") || normalizedName.includes(":"));
+  const underscoreSkillCall = !directMatchByName && !slashSkillCall
+    ? resolveSkillToolFromUnderscore(normalizedName, skills)
+    : undefined;
+  const unambiguousBare =
+    !directMatchByName && !slashSkillCall && !underscoreSkillCall
+      ? resolveUnambiguousBareName(normalizedName, skills)
+      : undefined;
+  const isSkillCall = slashSkillCall || underscoreSkillCall !== undefined ||
+    unambiguousBare !== undefined;
+  const embeddedCommand = !directMatchByName && !isSkillCall &&
       isRecord(normalizedArgs) &&
       typeof normalizedArgs.command === "string"
     ? normalizedArgs.command
@@ -1463,19 +1474,7 @@ async <T extends ZodType>(fc: FunctionCall): Promise<
           parseJsonObjectString(normalizedArgs.params) !== undefined))
     ? normalizedArgs.params
     : normalizedArgs;
-  const slashSkillCall = !directMatch &&
-    (normalizedName.includes("/") || normalizedName.includes(":"));
-  const underscoreSkillCall = !directMatch && !slashSkillCall
-    ? resolveSkillToolFromUnderscore(normalizedName, skills)
-    : undefined;
-  const unambiguousBare =
-    !directMatch && !slashSkillCall && !underscoreSkillCall
-      ? resolveUnambiguousBareName(normalizedName, skills)
-      : undefined;
-  const closeTopLevelMatch: Tool<T> | undefined = !directMatch &&
-      !slashSkillCall &&
-      underscoreSkillCall === undefined &&
-      unambiguousBare === undefined
+  const closeTopLevelMatch: Tool<T> | undefined = !directMatch && !isSkillCall
     ? (() => {
       const closeName = closestName(
         normalizedName,
@@ -1486,8 +1485,6 @@ async <T extends ZodType>(fc: FunctionCall): Promise<
         : undefined;
     })()
     : undefined;
-  const isSkillCall = slashSkillCall || underscoreSkillCall !== undefined ||
-    unambiguousBare !== undefined;
   const skillCommand = underscoreSkillCall ?? unambiguousBare ?? normalizedName;
   const invocationCorrections = embeddedDirectMatch
     ? [commandRewrittenCorrection(normalizedName, embeddedDirectMatch.name)]
@@ -3725,6 +3722,9 @@ export const createSkillTools = (
         return { ...out, result: prefix + out.result };
       }
 
+      if (/\s/.test(command.trim())) {
+        return `Invalid command format. Expected "skillName/toolName" (with tool arguments inside params), got "${command}". Available skills: ${skillNames}`;
+      }
       if (lastSep === -1) {
         return `Invalid command format. Expected "skillName/toolName", got "${command}". Available skills: ${skillNames}`;
       }

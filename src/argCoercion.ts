@@ -140,6 +140,9 @@ export const rootJsonObjectParseCorrection =
 export const numberParseCorrection = (path: string): string =>
   `parsed "${path}" from numeric string`;
 
+export const booleanParseCorrection = (path: string): string =>
+  `parsed "${path}" from boolean string`;
+
 export const parseJsonObjectString = (
   value: string,
 ): Record<string, unknown> | undefined => {
@@ -326,7 +329,30 @@ const parseNumericString = (
   return parsed;
 };
 
-const findNumberCoercions = (schema: any, args: any, path: Path): Wrap[] => {
+const isBooleanSchema = (node: any): boolean => {
+  if (!node || typeof node !== "object" || allowsString(node)) return false;
+  if (node.type === "boolean") return true;
+  if (Array.isArray(node.type) && node.type.includes("boolean")) return true;
+  if (Array.isArray(node.anyOf)) {
+    return node.anyOf.filter(isBooleanSchema).length === 1;
+  }
+  return false;
+};
+
+const parseBooleanString = (value: string): boolean | undefined => {
+  const lowered = value.trim().toLowerCase();
+  if (lowered === "true") return true;
+  if (lowered === "false") return false;
+  return undefined;
+};
+
+type PrimitiveCoercion = Wrap & { correction: string };
+
+const findPrimitiveCoercions = (
+  schema: any,
+  args: any,
+  path: Path,
+): PrimitiveCoercion[] => {
   if (args === undefined || args === null) return [];
   if (isPlainObject(args)) {
     const props = schemaProperties(schema);
@@ -334,7 +360,7 @@ const findNumberCoercions = (schema: any, args: any, path: Path): Wrap[] => {
     return Object.entries(args).flatMap(([key, value]) =>
       props[key] === undefined
         ? []
-        : findNumberCoercions(props[key], value, [...path, key])
+        : findPrimitiveCoercions(props[key], value, [...path, key])
     );
   }
   if (Array.isArray(args)) {
@@ -346,14 +372,27 @@ const findNumberCoercions = (schema: any, args: any, path: Path): Wrap[] => {
         : arrayNode.items;
       return itemSchema === undefined
         ? []
-        : findNumberCoercions(itemSchema, item, [...path, String(i)]);
+        : findPrimitiveCoercions(itemSchema, item, [...path, String(i)]);
     });
   }
   if (typeof args === "string") {
     const kind = numericSchemaKind(schema);
-    if (!kind) return [];
-    const parsed = parseNumericString(args, kind);
-    return parsed === undefined ? [] : [{ path, value: parsed }];
+    if (kind) {
+      const parsed = parseNumericString(args, kind);
+      return parsed === undefined ? [] : [{
+        path,
+        value: parsed,
+        correction: numberParseCorrection(path.join(".")),
+      }];
+    }
+    if (isBooleanSchema(schema)) {
+      const parsed = parseBooleanString(args);
+      return parsed === undefined ? [] : [{
+        path,
+        value: parsed,
+        correction: booleanParseCorrection(path.join(".")),
+      }];
+    }
   }
   return [];
 };
@@ -402,9 +441,9 @@ export const coerceArgs = (
     (acc, { path, value }) => setAtPath(acc, path, value),
     afterArrayParse,
   );
-  const numberParses = findNumberCoercions(schema, afterWraps, []);
+  const primitiveParses = findPrimitiveCoercions(schema, afterWraps, []);
   return {
-    args: numberParses.reduce(
+    args: primitiveParses.reduce(
       (acc, { path, value }) => setAtPath(acc, path, value),
       afterWraps,
     ),
@@ -414,7 +453,7 @@ export const coerceArgs = (
         jsonArrayParseCorrection(path.join("."))
       ),
       ...wraps.map(({ path }) => arrayWrapCorrection(path.join("."))),
-      ...numberParses.map(({ path }) => numberParseCorrection(path.join("."))),
+      ...primitiveParses.map(({ correction }) => correction),
     ],
   };
 };

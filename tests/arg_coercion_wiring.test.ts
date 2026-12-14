@@ -415,3 +415,69 @@ Deno.test("callToResult coerces numeric strings inside number arrays for skill t
     throw new Error(`expected coerced number array, got: ${strArray.result}`);
   }
 });
+
+Deno.test("callToResult routes direct and bare skill tools with a command parameter instead of hijacking into run_command", async () => {
+  const execTool = tool({
+    name: "exec",
+    description: "run a shell command",
+    parameters: z.object({ command: z.string() }),
+    handler: ({ command }) => Promise.resolve(`ran:${command}`),
+  });
+  const readTool = tool({
+    name: "read",
+    description: "read a file",
+    parameters: z.object({
+      path: z.string(),
+      line_numbers: z.boolean().optional(),
+    }),
+    handler: ({ path, line_numbers }) =>
+      Promise.resolve(`read:${path}:nums=${String(line_numbers)}`),
+  });
+  const skill = {
+    name: "workspace",
+    description: "workspace skill",
+    instructions: "x",
+    tools: [execTool, readTool],
+  };
+  const skillTools = createSkillTools([skill]);
+
+  const directSlash = await callToResult(skillTools, [skill])({
+    name: "workspace/exec",
+    args: { command: "cd /tmp/app && ls" },
+    id: "call-direct-slash-command-param",
+  });
+  if (!directSlash) throw new Error("expected a result");
+  assertEquals(directSlash.result, "ran:cd /tmp/app && ls");
+
+  const bareExec = await callToResult(skillTools, [skill])({
+    name: "exec",
+    args: { command: "echo /tmp/ok" },
+    id: "call-bare-command-param",
+  });
+  if (!bareExec) throw new Error("expected a result");
+  if (!bareExec.result.includes("ran:echo /tmp/ok")) {
+    throw new Error(`expected bare exec result, got: ${bareExec.result}`);
+  }
+
+  const boolString = await callToResult(skillTools, [skill])({
+    name: "workspace/read",
+    args: { path: "/app/main.ts", line_numbers: "false" },
+    id: "call-bool-string-param",
+  });
+  if (!boolString) throw new Error("expected a result");
+  if (!boolString.result.includes("read:/app/main.ts:nums=false")) {
+    throw new Error(`expected coerced boolean, got: ${boolString.result}`);
+  }
+
+  const shellInRunCommand = await callToResult(skillTools, [skill])({
+    name: "run_command",
+    args: { command: "cd /tmp/app && ls" },
+    id: "call-shell-in-run-command",
+  });
+  if (!shellInRunCommand) throw new Error("expected a result");
+  if (!shellInRunCommand.result.includes("skillName/toolName")) {
+    throw new Error(
+      `expected actionable skillName/toolName guidance, got: ${shellInRunCommand.result}`,
+    );
+  }
+});

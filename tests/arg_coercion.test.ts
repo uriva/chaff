@@ -2,6 +2,7 @@ import { assertEquals } from "@std/assert";
 import { z } from "zod/v4";
 import {
   arrayWrapCorrection,
+  booleanParseCorrection,
   coerceArgs,
   jsonArrayParseCorrection,
   numberParseCorrection,
@@ -382,4 +383,39 @@ Deno.test("coerceArgs does not coerce numeric strings when schema allows strings
   const { args, corrections } = coerceArgs(schema, input);
   assertEquals(args, input);
   assertEquals(corrections, []);
+});
+
+Deno.test("coerceArgs coerces boolean strings when schema expects boolean and leaves string-allowing unions untouched", () => {
+  const schema = schemaOf(
+    z.object({
+      lineNumbers: z.boolean().optional(),
+      verbose: z.boolean().nullable(),
+      flags: z.array(z.boolean()),
+      text: z.string(),
+      either: z.union([z.string(), z.boolean()]),
+      invalid: z.boolean(),
+    }),
+  );
+  const { args, corrections } = coerceArgs(schema, {
+    lineNumbers: "false",
+    verbose: " TRUE ",
+    flags: ["true", "false"],
+    text: "false",
+    either: "true",
+    invalid: "yes",
+  });
+  assertEquals(args, {
+    lineNumbers: false,
+    verbose: true,
+    flags: [true, false],
+    text: "false",
+    either: "true",
+    invalid: "yes",
+  });
+  assertEquals(corrections, [
+    booleanParseCorrection("lineNumbers"),
+    booleanParseCorrection("verbose"),
+    booleanParseCorrection("flags.0"),
+    booleanParseCorrection("flags.1"),
+  ]);
 });
