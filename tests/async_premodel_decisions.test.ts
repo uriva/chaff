@@ -1012,9 +1012,10 @@ Deno.test(
 );
 
 Deno.test(
-  "auto-unlearn retains normal-sized recently used skills across immediate follow-up turn and only evicts after minAutoUnlearnTurnGap turns",
+  "auto-unlearn retains recently active skills on borderline scores (0.35) and only evicts on high-confidence topic change (< 0.20)",
   async () => {
-    const lowScoreDecisionCaller = (
+    const decisionCallerForScore = (score: number) =>
+    (
       _state: unknown,
       // deno-lint-ignore no-explicit-any
       questions: Record<string, any>,
@@ -1025,12 +1026,12 @@ Deno.test(
             key,
             key === "requires_flash"
               ? { type: "choice" as const, choice: "lite" }
-              : { type: "noul" as const, noul: 0.05 },
+              : { type: "noul" as const, noul: score },
           ]),
         ),
       );
 
-    // 1 user turn after learning a normal-sized skill: must NOT auto-unlearn mid-flow
+    // Borderline score (0.35) mid-flow must NOT auto-unlearn the skill
     const recentTurnHistory: HistoryEvent[] = [
       participantUtteranceTurn({ name: "user", text: "Start setup." }),
       {
@@ -1049,7 +1050,7 @@ Deno.test(
     ];
 
     await pipe(
-      injectDecisionModel(lowScoreDecisionCaller),
+      injectDecisionModel(decisionCallerForScore(0.35)),
       injectCallModel(() =>
         Promise.resolve([ownUtteranceTurn("Open the screen and reply Ready.")])
       ),
@@ -1072,13 +1073,13 @@ Deno.test(
     assertEquals(
       recentUnlearns.length,
       0,
-      `Recently active skill must not be auto-unlearned after 1 user turn. Found: ${
+      `Borderline score (0.35) must not auto-unlearn an active skill mid-flow. Found: ${
         JSON.stringify(recentUnlearns)
       }`,
     );
 
-    // 2 user turns after learning without using the skill: auto-unlearn is allowed
-    const staleTurnHistory: HistoryEvent[] = [
+    // High-confidence topic change (score 0.05 < 0.20) evicts the skill
+    const topicChangeHistory: HistoryEvent[] = [
       ...recentTurnHistory,
       ownUtteranceTurn("Open the screen and reply Ready."),
       participantUtteranceTurn({
@@ -1088,11 +1089,11 @@ Deno.test(
     ];
 
     await pipe(
-      injectDecisionModel(lowScoreDecisionCaller),
+      injectDecisionModel(decisionCallerForScore(0.05)),
       injectCallModel(() =>
         Promise.resolve([ownUtteranceTurn("Here is one!")])
       ),
-      inMemoryDeps(staleTurnHistory),
+      inMemoryDeps(topicChangeHistory),
     )(() =>
       runAgent({
         provider: "anthropic",
@@ -1105,13 +1106,13 @@ Deno.test(
     )();
     await delay(30);
 
-    const staleUnlearns = staleTurnHistory.filter(
+    const topicChangeUnlearns = topicChangeHistory.filter(
       (e) => e.type === "tool_call" && e.id.startsWith("auto-unlearn-"),
     );
     assertEquals(
-      staleUnlearns.length,
+      topicChangeUnlearns.length,
       1,
-      "Stale normal-sized skill should auto-unlearn once 2+ user turns have passed without use",
+      "High-confidence topic change (0.05 < 0.20) should auto-unlearn the skill",
     );
   },
 );

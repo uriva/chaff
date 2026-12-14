@@ -1034,7 +1034,7 @@ export const decideSkillsWithDecisionModel = async (
       {
         type: "noul" as const,
         instructions:
-          `Does THIS conversation directly require calling a tool from the '${s.name}' skill (${s.description}) on this turn? Answer NO if available_top_level_tools already covers this turn, if the assistant can answer in plain text without calling a tool from '${s.name}' (e.g. greetings, clarifications, or confirmations), or if agent_role instructs delegating this work to a background child thread instead of running it here.`,
+          `Does THIS conversation directly require loading the '${s.name}' skill (${s.description}) on this turn? Answer NO if available_top_level_tools already covers this turn, if the user message is only a greeting, acknowledgment, confirmation, or brief conversational reply needing no skill action, or if agent_role instructs delegating this work to a background child thread instead of running it here.`,
       },
     ]),
     ...unlearnCandidates.map((s) => [

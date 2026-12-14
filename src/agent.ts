@@ -3956,8 +3956,6 @@ const currentRequestExecutedWorkflowTools = (
 ): boolean => currentRequestExecutedWorkflowToolNames(history).size > 0;
 
 export const idleSkillTurnWindow = 4;
-export const minAutoUnlearnTurnGap = 2;
-export const largeSkillAutoUnlearnTokenThreshold = 5_000;
 export const idleSkillGapMs = defaultSegmentGapMs;
 
 const isSkillActivityEvent =
@@ -4123,24 +4121,11 @@ const emitPendingUnlearnEvents = async (
       ) {
         return false;
       }
-      const skillTokens = Math.ceil(
-        formatActiveSkillsPrompt([skill], true).length / 4,
-      );
-      const lastActivityIndex = lastSkillActivityIndex(history, skill);
-      if (
-        lastActivityIndex !== -1 &&
-        skillTokens < largeSkillAutoUnlearnTokenThreshold &&
-        userTurnsSinceLastSkillActivity(history, lastActivityIndex) <
-          minAutoUnlearnTurnGap
-      ) {
-        return false;
-      }
-      if (
-        warmCache &&
-        billedHistoryTokens >= warmCacheMinTokens &&
-        skillTokens < billedHistoryTokens * 0.5
-      ) {
-        return false;
+      if (warmCache && billedHistoryTokens >= warmCacheMinTokens) {
+        const skillTokens = Math.ceil(
+          formatActiveSkillsPrompt([skill], true).length / 4,
+        );
+        if (skillTokens < billedHistoryTokens * 0.5) return false;
       }
       return true;
     },
