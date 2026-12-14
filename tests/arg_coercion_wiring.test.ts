@@ -1,6 +1,11 @@
 import { assertEquals } from "@std/assert";
 import { z } from "zod/v4";
-import { callToResult, createSkillTools, tool } from "../src/agent.ts";
+import {
+  callToResult,
+  createSkillTools,
+  runCommandParametersAliasCorrection,
+  tool,
+} from "../src/agent.ts";
 import {
   arrayWrapCorrection,
   numberParseCorrection,
@@ -479,5 +484,38 @@ Deno.test("callToResult routes direct and bare skill tools with a command parame
     throw new Error(
       `expected actionable skillName/toolName guidance, got: ${shellInRunCommand.result}`,
     );
+  }
+  if (!shellInRunCommand.result.includes('command="workspace/exec"')) {
+    throw new Error(
+      `expected concrete command-tool example, got: ${shellInRunCommand.result}`,
+    );
+  }
+});
+
+Deno.test("callToResult coerces run_command parameters alias to params", async () => {
+  const skill = {
+    name: "video",
+    description: "video skill",
+    instructions: "x",
+    tools: [findEpisode],
+  };
+  const skillTools = createSkillTools([skill]);
+  const out = await callToResult(skillTools, [skill])({
+    name: "run_command",
+    args: {
+      command: "video/find_episode",
+      parameters: { query: { name: "Lost", episode: 1, season: 2 } },
+    },
+    id: "call-run-cmd-parameters-alias",
+  });
+  if (!out) throw new Error("expected a result");
+  if (!out.result.startsWith("[arguments auto-corrected:")) {
+    throw new Error(`expected correction prefix, got: ${out.result}`);
+  }
+  if (!out.result.includes(runCommandParametersAliasCorrection)) {
+    throw new Error(`expected parameters alias notice, got: ${out.result}`);
+  }
+  if (!out.result.includes("found Lost s2e1")) {
+    throw new Error(`expected handler result, got: ${out.result}`);
   }
 });

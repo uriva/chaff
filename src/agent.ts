@@ -1357,6 +1357,47 @@ const stripNestedSpinnerText = (
   return rest;
 };
 
+export const runCommandParametersAliasCorrection =
+  'renamed "parameters" to "params"';
+
+const normalizeRunCommandArgs = (
+  args: unknown,
+): { args: unknown; corrections: string[] } => {
+  if (!isRecord(args) || !("parameters" in args) || "params" in args) {
+    return { args, corrections: [] };
+  }
+  const { parameters, ...rest } = args;
+  return {
+    args: { ...rest, params: parameters },
+    corrections: [runCommandParametersAliasCorrection],
+  };
+};
+
+const uniqueSkillToolWithCommandParam = (
+  skills: Skill[],
+): string | undefined => {
+  const matches = skills.flatMap((skill) =>
+    skill.tools
+      .filter((t) => {
+        const schema = z.toJSONSchema(t.parameters);
+        const props = isRecord(schema) && isRecord(schema.properties)
+          ? schema.properties
+          : undefined;
+        const required = isRecord(schema) && Array.isArray(schema.required)
+          ? schema.required
+          : [];
+        return Boolean(
+          props &&
+            isRecord(props.command) &&
+            props.command.type === "string" &&
+            required.includes("command"),
+        );
+      })
+      .map((t) => `${skill.name}/${t.name}`)
+  );
+  return matches.length === 1 ? matches[0] : undefined;
+};
+
 const unwrapParamsWrapper = (
   schema: unknown,
   args: unknown,
@@ -1523,15 +1564,19 @@ async <T extends ZodType>(fc: FunctionCall): Promise<
   }
   const { handler, parameters } = action;
   const jsonSchema = z.toJSONSchema(parameters);
+  const normalizedRunCmd = action.name === runCommandToolName
+    ? normalizeRunCommandArgs(effectiveArgs)
+    : { args: effectiveArgs, corrections: [] };
   const unwrappedArgs = action.name !== runCommandToolName
-    ? unwrapParamsWrapper(jsonSchema, effectiveArgs)
-    : effectiveArgs;
+    ? unwrapParamsWrapper(jsonSchema, normalizedRunCmd.args)
+    : normalizedRunCmd.args;
   const coerced = coerceArgs(
     jsonSchema,
     hoistNestedSpinnerText(jsonSchema, unwrappedArgs),
   );
   const prefix = correctionPrefix([
     ...invocationCorrections,
+    ...normalizedRunCmd.corrections,
     ...coerced.corrections,
   ]);
   const parseResult = parseWithCatch(parameters, jsonSchema, coerced.args);
@@ -3723,7 +3768,11 @@ export const createSkillTools = (
       }
 
       if (/\s/.test(command.trim())) {
-        return `Invalid command format. Expected "skillName/toolName" (with tool arguments inside params), got "${command}". Available skills: ${skillNames}`;
+        const cmdTool = uniqueSkillToolWithCommandParam(skills);
+        const example = cmdTool
+          ? ` Use command="${cmdTool}" with params={"command": "..."}.`
+          : "";
+        return `Invalid command format. Expected "skillName/toolName" (with tool arguments inside params), got "${command}".${example} Available skills: ${skillNames}`;
       }
       if (lastSep === -1) {
         return `Invalid command format. Expected "skillName/toolName", got "${command}". Available skills: ${skillNames}`;
