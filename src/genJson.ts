@@ -2,7 +2,14 @@ import type { ChatCompletionMessageParam } from "openai/resources/index.mjs";
 import { empty } from "gamla";
 import { z, type ZodType } from "zod/v4";
 import type { MediaAttachment } from "./agent.ts";
-import { decide, isDecisionField, isStringField } from "./decisionModel.ts";
+import {
+  decide,
+  type DecisionInput,
+  type DecisionMediaPart,
+  isDecisionField,
+  isStringField,
+  mediaAttachmentToDecisionPart,
+} from "./decisionModel.ts";
 import { deepseekGenJsonFromConvo } from "./deepseekJson.ts";
 import { geminiGenJsonFromConvo } from "./gemini.ts";
 import { kimiGenJsonFromConvo } from "./kimiJson.ts";
@@ -79,6 +86,22 @@ export const genJsonOverride: Injection<any> = context(() => null);
 const isRecord = (val: unknown): val is Record<string, unknown> =>
   typeof val === "object" && val !== null;
 
+const toDecisionUserInput = (
+  userMsg: string,
+  attachments?: MediaAttachment[],
+): DecisionInput | undefined => {
+  if (!attachments || empty(attachments)) return userMsg;
+  const converted = attachments.map(mediaAttachmentToDecisionPart);
+  if (converted.some((part) => part === undefined)) return undefined;
+  const mediaParts = converted.filter((part): part is DecisionMediaPart =>
+    part !== undefined
+  );
+  return [
+    ...mediaParts,
+    ...(userMsg ? [{ type: "text" as const, text: userMsg }] : []),
+  ];
+};
+
 export const genJson =
   <T extends ZodType>(opts: ModelOpts, systemMsg: string, zodType: T) =>
   async (
@@ -90,18 +113,13 @@ export const genJson =
       return override(opts, systemMsg, zodType)(userMsg, attachments);
     }
 
-    if (attachments && !empty(attachments)) {
-      return genJsonFromConvo(
-        opts,
-        structuredMsgs(systemMsg, userMsg),
-        zodType,
-        attachments,
-      );
-    }
+    const decisionUserMsg = !opts.disableDecisionRouting
+      ? toDecisionUserInput(userMsg, attachments)
+      : undefined;
 
-    if (!opts.disableDecisionRouting && isDecisionField(zodType)) {
+    if (decisionUserMsg !== undefined && isDecisionField(zodType)) {
       try {
-        return await decide(systemMsg, zodType)(userMsg);
+        return await decide(systemMsg, zodType)(decisionUserMsg);
       } catch {
         return genJsonFromConvo(
           opts,
@@ -112,7 +130,7 @@ export const genJson =
       }
     }
 
-    const isObj = !opts.disableDecisionRouting && isRecord(zodType) &&
+    const isObj = decisionUserMsg !== undefined && isRecord(zodType) &&
       isRecord(zodType.shape);
     if (isObj) {
       const shape = zodType.shape as Record<string, ZodType>;
@@ -128,7 +146,7 @@ export const genJson =
 
       if (empty(stringKeys) && empty(otherKeys) && !empty(decisionKeys)) {
         try {
-          return await decide(systemMsg, zodType)(userMsg);
+          return await decide(systemMsg, zodType)(decisionUserMsg);
         } catch {
           return genJsonFromConvo(
             opts,
@@ -183,7 +201,8 @@ export function decideWithReasoningOnPositive<T extends ZodType>(
     userMsg: string,
     attachments?: MediaAttachment[],
   ): Promise<z.infer<T>> => {
-    if (attachments && !empty(attachments)) {
+    const decisionUserMsg = toDecisionUserInput(userMsg, attachments);
+    if (decisionUserMsg === undefined) {
       return genJsonFromConvo(
         opts,
         structuredMsgs(systemMsg, userMsg),
@@ -225,7 +244,7 @@ export function decideWithReasoningOnPositive<T extends ZodType>(
 
     let decisionRes: Record<string, unknown>;
     try {
-      const res = await decide(systemMsg, decisionSchema)(userMsg);
+      const res = await decide(systemMsg, decisionSchema)(decisionUserMsg);
       decisionRes = isRecord(res) ? res : {};
     } catch {
       return genJsonFromConvo(

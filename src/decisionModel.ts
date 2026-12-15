@@ -5,14 +5,17 @@ import { ThinkingLevel } from "@google/genai";
 import { getEnv } from "./runtime.ts";
 import type {
   HistoryEvent,
+  MediaAttachment,
   ParticipantUtterance,
   Skill,
   Tool,
 } from "./agent.ts";
 import { hasInterveningConversationTurn } from "./compaction.ts";
 import {
+  accessDecisionToken,
   accessGeminiDecisionToken,
   callGeminiDecisionModel,
+  injectDecisionToken,
   routeThinkingLevelWithGemini,
 } from "./geminiDecision.ts";
 import {
@@ -81,9 +84,12 @@ export type ChoiceDecisionAnswer = {
   probabilities?: Record<string, number>;
 };
 
+export { accessDecisionToken, injectDecisionToken };
+
 export type NoulDecisionAnswer = {
   type: "noul";
   noul: number;
+  confidence?: number;
 };
 
 export type ScoreDecisionAnswer = {
@@ -107,6 +113,108 @@ export type DecisionAnswer =
   | ScoreDecisionAnswer
   | NumberDecisionAnswer;
 
+export type DecisionMediaResolution = "low" | "medium" | "high" | "ultra_high";
+
+export type DecisionTextPart = {
+  type: "text";
+  text: string;
+};
+
+type DecisionMediaSource =
+  | { uri: string; data?: never }
+  | { data: string; uri?: never };
+
+type DecisionMediaBase = DecisionMediaSource & {
+  mimeType: string;
+  resolution?: DecisionMediaResolution;
+};
+
+export type DecisionImagePart = DecisionMediaBase & { type: "image" };
+export type DecisionVideoPart = DecisionMediaBase & { type: "video" };
+export type DecisionAudioPart = DecisionMediaBase & { type: "audio" };
+export type DecisionDocumentPart = DecisionMediaBase & { type: "document" };
+
+export type DecisionMediaPart =
+  | DecisionImagePart
+  | DecisionVideoPart
+  | DecisionAudioPart
+  | DecisionDocumentPart;
+
+export type DecisionInputPart = DecisionTextPart | DecisionMediaPart;
+
+export type DecisionInput =
+  | string
+  | DecisionInputPart
+  | DecisionInputPart[]
+  | Record<string, unknown>;
+
+export type DecisionCandidate<T = unknown> = {
+  id: string;
+  label?: string;
+  input: DecisionInput;
+  item?: T;
+};
+
+export type ScoredDecisionCandidate<T = unknown> = {
+  id: string;
+  score: number;
+  confidence?: number;
+  candidate: DecisionCandidate<T>;
+};
+
+export type ScoreCandidatesOpts<T = unknown> = {
+  prompt: string;
+  context?: DecisionInput;
+  candidates: DecisionCandidate<T>[];
+  criterion?: { true?: string; false?: string };
+  questionKeyPrefix?: string;
+};
+
+const decisionMediaTypes = new Set(["image", "video", "audio", "document"]);
+
+const isPlainRecord = (val: unknown): val is Record<string, unknown> =>
+  typeof val === "object" && val !== null && !Array.isArray(val);
+
+export const isDecisionMediaPart = (val: unknown): val is DecisionMediaPart =>
+  isPlainRecord(val) &&
+  typeof val.type === "string" &&
+  decisionMediaTypes.has(val.type) &&
+  typeof val.mimeType === "string" &&
+  (typeof val.uri === "string" || typeof val.data === "string");
+
+export const isDecisionInputPart = (val: unknown): val is DecisionInputPart =>
+  (isPlainRecord(val) && val.type === "text" && typeof val.text === "string") ||
+  isDecisionMediaPart(val);
+
+export const hasDecisionMedia = (state: unknown): boolean => {
+  if (isDecisionMediaPart(state)) return true;
+  if (Array.isArray(state)) return state.some(hasDecisionMedia);
+  if (isPlainRecord(state)) return Object.values(state).some(hasDecisionMedia);
+  return false;
+};
+
+export const mediaAttachmentToDecisionPart = (
+  att: MediaAttachment,
+): DecisionMediaPart | undefined => {
+  const mime = att.mimeType.toLowerCase();
+  const type = mime.startsWith("image/")
+    ? "image"
+    : mime.startsWith("video/")
+    ? "video"
+    : mime.startsWith("audio/")
+    ? "audio"
+    : mime === "application/pdf"
+    ? "document"
+    : undefined;
+  if (!type) return undefined;
+  if (att.kind === "file") {
+    return /^https?:\/\//i.test(att.fileUri)
+      ? { type, uri: att.fileUri, mimeType: att.mimeType }
+      : undefined;
+  }
+  return { type, data: att.dataBase64, mimeType: att.mimeType };
+};
+
 export type DecisionModelCaller = (
   state: unknown,
   questions: Record<string, DecisionQuestion>,
@@ -114,11 +222,12 @@ export type DecisionModelCaller = (
 
 export type DecisionProvider = "gemini" | "jev" | "respan";
 
+const multimodalDecisionProviders: readonly DecisionProvider[] = ["gemini"];
+
 const decisionProviderInjection: Injection<() => DecisionProvider | undefined> =
   context((): DecisionProvider | undefined => {
     const env = getEnv("DECISION_PROVIDER");
-    if (env === "gemini" || env === "jev" || env === "respan") return env;
-    return undefined;
+    return env === "gemini" ? env : undefined;
   });
 
 export const accessDecisionProvider = decisionProviderInjection.access;
@@ -137,23 +246,24 @@ const hasProviderToken = (provider: DecisionProvider): boolean =>
     ? hasNonEmptyToken(accessJevToken())
     : hasNonEmptyToken(accessRespanToken());
 
-const allDecisionProviders: readonly DecisionProvider[] = [
-  "gemini",
-  "jev",
-  "respan",
-];
-
 export const resolveDecisionProvider = (): DecisionProvider => {
   const configured = accessDecisionProvider();
   if (configured) return configured;
-  return allDecisionProviders.find(hasProviderToken) ?? "gemini";
+  return multimodalDecisionProviders.find(hasProviderToken) ?? "gemini";
 };
 
-const candidateProviders = (): DecisionProvider[] => {
+const candidateProviders = (
+  requireMultimodal = false,
+): DecisionProvider[] => {
   const primary = resolveDecisionProvider();
+  if (requireMultimodal && !multimodalDecisionProviders.includes(primary)) {
+    return [...multimodalDecisionProviders];
+  }
   return [
     primary,
-    ...allDecisionProviders.filter((p) => p !== primary && hasProviderToken(p)),
+    ...multimodalDecisionProviders.filter((p) =>
+      p !== primary && hasProviderToken(p)
+    ),
   ];
 };
 
@@ -209,7 +319,7 @@ export const callDecisionModel = (
     return override(state, questions);
   }
   return runWithProviderFallbacks(
-    candidateProviders(),
+    candidateProviders(hasDecisionMedia(state)),
     callProviderDecisionModel(state, questions),
   );
 };
@@ -434,7 +544,20 @@ const formatStateForDecision = (
   if (typeof userMsg === "string") {
     return systemMsg ? { instructions: systemMsg, content: userMsg } : userMsg;
   }
-  if (isRecord(userMsg)) {
+  if (isDecisionInputPart(userMsg)) {
+    return systemMsg
+      ? [{ type: "text" as const, text: systemMsg }, userMsg]
+      : [userMsg];
+  }
+  if (Array.isArray(userMsg)) {
+    if (userMsg.some(isDecisionInputPart)) {
+      return systemMsg
+        ? [{ type: "text" as const, text: systemMsg }, ...userMsg]
+        : userMsg;
+    }
+    return userMsg;
+  }
+  if (isPlainRecord(userMsg)) {
     return systemMsg && !("instructions" in userMsg) && !("prompt" in userMsg)
       ? { instructions: systemMsg, ...userMsg }
       : userMsg;
@@ -528,6 +651,80 @@ export function decide<T extends ZodType>(
 }
 
 export const genDecision = decide;
+
+const normalizeToDecisionParts = (
+  input: DecisionInput,
+): DecisionInputPart[] => {
+  if (typeof input === "string") {
+    return input.trim() ? [{ type: "text", text: input }] : [];
+  }
+  if (isDecisionInputPart(input)) return [input];
+  if (Array.isArray(input)) {
+    return input.flatMap((item): DecisionInputPart[] =>
+      isDecisionInputPart(item)
+        ? [item]
+        : [{ type: "text", text: JSON.stringify(item) }]
+    );
+  }
+  return [{ type: "text", text: JSON.stringify(input) }];
+};
+
+const sanitizeKeyPrefix = (raw: string): string => {
+  const cleaned = raw.replace(/[^A-Za-z0-9_-]/g, "_").replace(/^_+|_+$/g, "");
+  return cleaned || "candidate";
+};
+
+export const scoreCandidates = async <T = unknown>(
+  opts: ScoreCandidatesOpts<T>,
+): Promise<ScoredDecisionCandidate<T>[]> => {
+  if (empty(opts.candidates)) return [];
+  const prefix = sanitizeKeyPrefix(opts.questionKeyPrefix ?? "candidate");
+  const stateParts: DecisionInputPart[] = [
+    ...(opts.prompt.trim()
+      ? [{ type: "text" as const, text: opts.prompt }]
+      : []),
+    ...(opts.context !== undefined
+      ? normalizeToDecisionParts(opts.context)
+      : []),
+    ...opts.candidates.flatMap((candidate, idx): DecisionInputPart[] => [
+      {
+        type: "text" as const,
+        text: `\nCandidate [${idx}] (${candidate.label ?? candidate.id}):`,
+      },
+      ...normalizeToDecisionParts(candidate.input),
+    ]),
+  ];
+
+  const questions = Object.fromEntries(
+    opts.candidates.map((candidate, idx) => [
+      `${prefix}_${idx}`,
+      {
+        type: "noul" as const,
+        instructions: `Evaluate Candidate [${idx}] (${
+          candidate.label ?? candidate.id
+        }) against: ${opts.prompt}`,
+        ...(opts.criterion ? { criteria: opts.criterion } : {}),
+      },
+    ]),
+  );
+
+  const answers = await callDecisionModel(stateParts, questions);
+  return opts.candidates.map((candidate, idx): ScoredDecisionCandidate<T> => {
+    const ans = answers[`${prefix}_${idx}`];
+    const score = ans?.type === "noul"
+      ? ans.noul
+      : ans?.type === "score"
+      ? ans.score
+      : 0;
+    const confidence = ans && "confidence" in ans ? ans.confidence : undefined;
+    return {
+      id: candidate.id,
+      score,
+      ...(confidence !== undefined ? { confidence } : {}),
+      candidate,
+    };
+  }).sort((a, b) => b.score - a.score);
+};
 
 export const lastParticipantUtterance = (
   history: HistoryEvent[],
@@ -677,12 +874,13 @@ export const routeThinkingLevel = async (
     }
     return ThinkingLevel.HIGH;
   }
-  if (!allDecisionProviders.some(hasProviderToken)) {
+  const providers = candidateProviders(hasDecisionMedia(state));
+  if (!providers.some(hasProviderToken)) {
     return ThinkingLevel.HIGH;
   }
   try {
     return await runWithProviderFallbacks(
-      candidateProviders(),
+      providers,
       routeProviderThinkingLevel(state),
     );
   } catch (err) {
@@ -730,7 +928,7 @@ export const decideThinkingLevelWithDecisionModel = async (
   }
   try {
     return await runWithProviderFallbacks(
-      candidateProviders(),
+      candidateProviders(hasDecisionMedia(state)),
       routeProviderThinkingLevel(state),
     );
   } catch (err) {

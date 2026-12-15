@@ -13,14 +13,18 @@ import {
   genJson,
   injectCacher,
   injectDecisionProvider,
+  injectDecisionToken,
   injectGeminiDecisionToken,
   injectGeminiDecisionUrl,
   injectGeminiToken,
   injectJevToken,
   injectRespanToken,
+  isDecisionModelAvailable,
+  mediaAttachmentToDecisionPart,
   participantUtteranceTurn,
   resolveDecisionProvider,
   routeThinkingLevelWithGemini,
+  scoreCandidates,
   type Skill,
   type Tool,
   z,
@@ -604,5 +608,412 @@ Deno.test(
         "Expected worker thread without delegation rule/tool to still auto-learn browser/web",
       );
     })();
+  }),
+);
+
+const testPassthroughCacher = () => ((f: unknown) => f) as never;
+
+const bytesToBase64 = (bytes: Uint8Array): string => {
+  const chunkSize = 0x8000;
+  const chunkCount = Math.ceil(bytes.length / chunkSize);
+  const chunks = Array.from(
+    { length: chunkCount },
+    (_, i) =>
+      String.fromCharCode(
+        ...bytes.subarray(i * chunkSize, (i + 1) * chunkSize),
+      ),
+  );
+  return btoa(chunks.join(""));
+};
+
+Deno.test("defaultGeminiDecisionModel uses gemini-decision-2", () => {
+  assertEquals(defaultGeminiDecisionModel, "gemini-decision-2");
+});
+
+Deno.test(
+  "internal decision routing uses multimodal decision model only even when Jev or Respan tokens are set",
+  () => {
+    pipe(
+      injectGeminiToken(""),
+      injectGeminiDecisionToken(""),
+      injectDecisionToken(""),
+      injectJevToken("test-jev-key"),
+      injectRespanToken("test-respan-key"),
+    )(() => {
+      assertEquals(resolveDecisionProvider(), "gemini");
+      assertEquals(isDecisionModelAvailable(), false);
+    })();
+
+    pipe(
+      injectGeminiToken(""),
+      injectGeminiDecisionToken(""),
+      injectDecisionToken("provider-agnostic-token"),
+      injectJevToken("test-jev-key"),
+      injectRespanToken("test-respan-key"),
+    )(() => {
+      assertEquals(resolveDecisionProvider(), "gemini");
+      assertEquals(isDecisionModelAvailable(), true);
+    })();
+  },
+);
+
+Deno.test(
+  "multimodal DecisionInput translates mime_type on the wire, preserves noul confidence, and normalizes signed URL cache keys",
+  async () => {
+    const capturedRequests: {
+      apiKey: string | null;
+      body: Record<string, unknown>;
+    }[] = [];
+
+    const server = Deno.serve({ port: 0 }, async (req) => {
+      const body = await req.json();
+      capturedRequests.push({
+        apiKey: req.headers.get("x-goog-api-key"),
+        body,
+      });
+      return new Response(
+        JSON.stringify({
+          answers: {
+            relevance: {
+              type: "noul",
+              noul: 0.91,
+              confidence: 0.87,
+            },
+          },
+        }),
+        { headers: { "Content-Type": "application/json" } },
+      );
+    });
+
+    const url = `http://localhost:${server.addr.port}`;
+    const clipPath =
+      `https://storage.googleapis.com/scenes-vector-db/clips/clip-${Date.now()}.mp4`;
+
+    await pipe(
+      injectCacher(testPassthroughCacher),
+      injectGeminiDecisionUrl(url),
+      injectDecisionToken("agnostic-decision-key"),
+      injectJevToken("ignored-jev-key"),
+      injectRespanToken("ignored-respan-key"),
+    )(async () => {
+      const questions = {
+        relevance: {
+          type: "noul" as const,
+          instructions: "Does the clip match the query?",
+        },
+      };
+
+      const answers1 = await callDecisionModel(
+        [
+          { type: "text", text: "Find the glowing sword duel in snow" },
+          {
+            type: "video",
+            uri:
+              `${clipPath}?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Date=20261216T000000Z&X-Goog-Expires=3600&X-Goog-Signature=sig-alpha`,
+            mimeType: "video/mp4",
+            resolution: "low",
+          },
+          {
+            type: "image",
+            data: "AAAA",
+            mimeType: "image/png",
+          },
+        ],
+        questions,
+      );
+
+      assertEquals(answers1.relevance.type, "noul");
+      assertEquals(
+        answers1.relevance.type === "noul" && answers1.relevance.noul,
+        0.91,
+      );
+      assertEquals(
+        answers1.relevance.type === "noul" && answers1.relevance.confidence,
+        0.87,
+      );
+      assertEquals(capturedRequests.length, 1);
+      assertEquals(capturedRequests[0].apiKey, "agnostic-decision-key");
+      assertEquals(capturedRequests[0].body.model, "gemini-decision-2");
+      assertEquals(capturedRequests[0].body.input, [
+        { type: "text", text: "Find the glowing sword duel in snow" },
+        {
+          type: "video",
+          uri:
+            `${clipPath}?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Date=20261216T000000Z&X-Goog-Expires=3600&X-Goog-Signature=sig-alpha`,
+          mime_type: "video/mp4",
+          resolution: "low",
+        },
+        {
+          type: "image",
+          data: "AAAA",
+          mime_type: "image/png",
+        },
+      ]);
+
+      const answers2 = await callDecisionModel(
+        [
+          { type: "text", text: "Find the glowing sword duel in snow" },
+          {
+            type: "video",
+            uri:
+              `${clipPath}?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Date=20261216T010000Z&X-Goog-Expires=3600&X-Goog-Signature=sig-beta`,
+            mimeType: "video/mp4",
+            resolution: "low",
+          },
+          {
+            type: "image",
+            data: "AAAA",
+            mimeType: "image/png",
+          },
+        ],
+        questions,
+      );
+
+      assertEquals(answers2.relevance, answers1.relevance);
+      assertEquals(capturedRequests.length, 1);
+    })();
+
+    await server.shutdown();
+  },
+);
+
+Deno.test(
+  "decide supports multimodal arrays and scoreCandidates ranks all candidates in one batched call",
+  async () => {
+    const capturedRequests: Record<string, unknown>[] = [];
+    const server = Deno.serve({ port: 0 }, async (req) => {
+      const body = await req.json();
+      capturedRequests.push(body);
+      const questions = Object.keys(body.questions ?? {});
+      if (questions.includes("decision")) {
+        return new Response(
+          JSON.stringify({
+            answers: {
+              decision: { type: "noul", noul: 0.95, confidence: 0.95 },
+            },
+          }),
+          { headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          answers: {
+            candidate_0: { type: "noul", noul: 0.22, confidence: 0.78 },
+            candidate_1: { type: "noul", noul: 0.94, confidence: 0.94 },
+            candidate_2: { type: "noul", noul: 0.63, confidence: 0.63 },
+          },
+        }),
+        { headers: { "Content-Type": "application/json" } },
+      );
+    });
+
+    const url = `http://localhost:${server.addr.port}`;
+    const nonce = Date.now();
+
+    await pipe(
+      injectCacher(testPassthroughCacher),
+      injectGeminiDecisionUrl(url),
+      injectDecisionToken("agnostic-decision-key"),
+    )(async () => {
+      const isChase = await decide(
+        "Does this clip show a car chase?",
+        z.boolean(),
+      )([
+        {
+          type: "video",
+          uri: `https://example.com/chase-${nonce}.mp4`,
+          mimeType: "video/mp4",
+        },
+      ]);
+      assertEquals(isChase, true);
+      assertEquals(capturedRequests.length, 1);
+      assertEquals(capturedRequests[0].input, [
+        { type: "text", text: "Does this clip show a car chase?" },
+        {
+          type: "video",
+          uri: `https://example.com/chase-${nonce}.mp4`,
+          mime_type: "video/mp4",
+        },
+      ]);
+
+      const ranked = await scoreCandidates({
+        prompt: `Rank which clips depict the described scene (${nonce}).`,
+        context: "Scene query: neon rooftop confrontation in the rain",
+        candidates: [
+          {
+            id: "c1",
+            label: "00:01:10-00:01:20",
+            input: [{
+              type: "video",
+              uri: `https://example.com/clip-1-${nonce}.mp4`,
+              mimeType: "video/mp4",
+              resolution: "low",
+            }],
+            item: { rankKey: "first" },
+          },
+          {
+            id: "c2",
+            label: "00:04:00-00:04:10",
+            input: [{
+              type: "video",
+              uri: `https://example.com/clip-2-${nonce}.mp4`,
+              mimeType: "video/mp4",
+              resolution: "low",
+            }],
+            item: { rankKey: "second" },
+          },
+          {
+            id: "c3",
+            label: "00:08:30-00:08:40",
+            input: [{
+              type: "video",
+              uri: `https://example.com/clip-3-${nonce}.mp4`,
+              mimeType: "video/mp4",
+              resolution: "low",
+            }],
+            item: { rankKey: "third" },
+          },
+        ],
+        criterion: {
+          true: "Clip depicts the described scene",
+          false: "Clip does not depict the described scene",
+        },
+      });
+
+      assertEquals(capturedRequests.length, 2);
+      assertEquals(ranked.map((r) => r.id), ["c2", "c3", "c1"]);
+      assertEquals(ranked[0].score, 0.94);
+      assertEquals(ranked[0].confidence, 0.94);
+      assertEquals(ranked[0].candidate.item, { rankKey: "second" });
+    })();
+
+    await server.shutdown();
+  },
+);
+
+Deno.test(
+  "genJson routes decision-only schemas with MediaAttachment through multimodal decide",
+  async () => {
+    const capturedRequests: Record<string, unknown>[] = [];
+    const server = Deno.serve({ port: 0 }, async (req) => {
+      const body = await req.json();
+      capturedRequests.push(body);
+      return new Response(
+        JSON.stringify({
+          answers: {
+            containsDog: { type: "noul", noul: 0.97, confidence: 0.97 },
+          },
+        }),
+        { headers: { "Content-Type": "application/json" } },
+      );
+    });
+
+    const url = `http://localhost:${server.addr.port}`;
+    const nonce = Date.now();
+
+    await pipe(
+      injectCacher(testPassthroughCacher),
+      injectGeminiDecisionUrl(url),
+      injectDecisionToken("agnostic-decision-key"),
+    )(async () => {
+      const check = genJson(
+        { provider: "google", tier: "flash" },
+        "Classify the attached media.",
+        z.object({
+          containsDog: z.boolean().describe("Does the image show a dog?"),
+        }),
+      );
+      const res = await check(`Inspect attachment ${nonce}`, [
+        {
+          kind: "file",
+          mimeType: "image/jpeg",
+          fileUri: `https://example.com/dog-${nonce}.jpg`,
+        },
+      ]);
+      assertEquals(res, { containsDog: true });
+      assertEquals(capturedRequests.length, 1);
+      assertEquals(capturedRequests[0].input, [
+        {
+          type: "text",
+          text: "Classify the attached media.",
+        },
+        {
+          type: "image",
+          uri: `https://example.com/dog-${nonce}.jpg`,
+          mime_type: "image/jpeg",
+        },
+        {
+          type: "text",
+          text: `Inspect attachment ${nonce}`,
+        },
+      ]);
+    })();
+
+    await server.shutdown();
+  },
+);
+
+Deno.test("mediaAttachmentToDecisionPart ignores non-HTTP file URIs", () => {
+  assertEquals(
+    mediaAttachmentToDecisionPart({
+      kind: "file",
+      mimeType: "image/jpeg",
+      fileUri: "gs://bucket/x.jpg",
+    }),
+    undefined,
+  );
+  assertEquals(
+    mediaAttachmentToDecisionPart({
+      kind: "file",
+      mimeType: "image/jpeg",
+      fileUri: "https://example.com/x.jpg",
+    }),
+    {
+      type: "image",
+      uri: "https://example.com/x.jpg",
+      mimeType: "image/jpeg",
+    },
+  );
+});
+
+Deno.test(
+  "scoreCandidates accurately ranks dog.jpg over empty frame on gemini-decision-2",
+  injectSecrets(async () => {
+    if (!Deno.env.get("GEMINI_API_KEY")) return;
+    const dogBytes = await Deno.readFile(
+      new URL("../dog.jpg", import.meta.url),
+    );
+    const dogBase64 = bytesToBase64(dogBytes);
+    const blankPngBase64 =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aW1QAAAAASUVORK5CYII=";
+
+    const ranked = await scoreCandidates({
+      prompt: "Determine which image clearly shows a dog.",
+      candidates: [
+        {
+          id: "blank",
+          label: "candidate A",
+          input: [{
+            type: "image",
+            data: blankPngBase64,
+            mimeType: "image/png",
+          }],
+        },
+        {
+          id: "dog",
+          label: "candidate B",
+          input: [{ type: "image", data: dogBase64, mimeType: "image/jpeg" }],
+        },
+      ],
+      criterion: {
+        true: "Image shows a dog",
+        false: "Image does not show a dog",
+      },
+    });
+
+    assertEquals(ranked[0].id, "dog");
+    assertEquals(ranked[0].score > 0.7, true);
+    assertEquals(ranked[1].id, "blank");
+    assertEquals(ranked[1].score < 0.3, true);
   }),
 );
