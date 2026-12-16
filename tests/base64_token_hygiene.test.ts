@@ -1,5 +1,6 @@
-import { assert } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import {
+  estimatedMediaAttachmentTokens,
   estimateTokens,
   ownEditMessageTurn,
   participantUtteranceTurn,
@@ -10,6 +11,7 @@ import { eventsToPlainText } from "../src/compaction.ts";
 // character (thousands of "tokens") and shipped verbatim into plain-text
 // projections (progress-check prompts, summarizer prompts).
 const bigBase64 = "A".repeat(12_000);
+const tinyBase64 = "AAAA";
 
 const attachment = {
   kind: "inline" as const,
@@ -18,15 +20,29 @@ const attachment = {
 };
 
 Deno.test("token estimates do not tokenize inline base64 blobs", async () => {
-  const event = participantUtteranceTurn({
+  const eventBig = participantUtteranceTurn({
     name: "user",
     text: "photo",
     attachments: [attachment],
   });
-  const tokens = await estimateTokens(event);
+  const eventTiny = participantUtteranceTurn({
+    name: "user",
+    text: "photo",
+    attachments: [{
+      ...attachment,
+      dataBase64: tinyBase64,
+    }],
+  });
+  const tokensBig = await estimateTokens(eventBig);
+  const tokensTiny = await estimateTokens(eventTiny);
+  assertEquals(
+    tokensBig,
+    tokensTiny,
+    "base64 length must not change token estimate",
+  );
   assert(
-    tokens < 200,
-    `expected a small estimate for an event whose payload is one image attachment, got ${tokens} (base64 must not be BPE-tokenized)`,
+    tokensBig < estimatedMediaAttachmentTokens + 200,
+    `expected bounded multimodal estimate for an image attachment, got ${tokensBig} (base64 must not be BPE-tokenized)`,
   );
 });
 
