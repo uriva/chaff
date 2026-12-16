@@ -4,6 +4,8 @@ import {
   type AudioSession,
   type AudioSessionEvent,
   createDuplexPair,
+  type DuplexMessage,
+  type HistoryEvent,
   injectGeminiToken,
   runAgent,
   type Skill,
@@ -168,7 +170,12 @@ const makeFakeAudioSession = () => {
   const captured = {
     initialPrompt: "",
     contextUpdatePrompts: [] as string[],
-    toolResponses: [] as Array<{ id: string; name: string; response: unknown }>,
+    toolResponses: [] as Array<{
+      id: string;
+      name: string;
+      response: unknown;
+      scheduling?: "WHEN_IDLE" | "SILENT" | "INTERRUPT";
+    }>,
     emitEvent: (_event: AudioSessionEvent) => {},
   };
   const factory = (config: AudioSessionConfig): Promise<AudioSession> => {
@@ -192,6 +199,7 @@ const makeFakeAudioSession = () => {
           id: params.id,
           name: params.name,
           response: params.response,
+          scheduling: params.scheduling,
         });
       },
       close: () => Promise.resolve(),
@@ -476,5 +484,307 @@ Deno.test(
         JSON.stringify(argsProp)
       }`,
     );
+  },
+);
+
+const makeChunk = (label: string) => ({
+  mimeType: "audio/pcm;rate=24000",
+  dataBase64: btoa(label),
+});
+
+const ownUtteranceTexts = (events: HistoryEvent[]) =>
+  events
+    .filter((e): e is Extract<HistoryEvent, { type: "own_utterance" }> =>
+      e.type === "own_utterance"
+    )
+    .map((e) => e.text);
+
+const receivedAudioData = (messages: DuplexMessage[]) =>
+  messages
+    .filter((m): m is Extract<DuplexMessage, { type: "audio" }> =>
+      m.type === "audio"
+    )
+    .flatMap((m) => m.chunks.map((c) => c.dataBase64));
+
+const makeEndCallHarness = (
+  handler?: (args: { reason: string }) => Promise<string>,
+) => {
+  const { left: testEndpoint, right: agentEndpoint } = createDuplexPair();
+  const { captured, factory } = makeFakeAudioSession();
+  const received: DuplexMessage[] = [];
+  const outputEvents: HistoryEvent[] = [];
+  testEndpoint.onData((msg) => {
+    received.push(msg);
+  });
+  const endCallTool = tool({
+    name: "end_call",
+    description: "Hang up the call",
+    parameters: z.object({ reason: z.string() }),
+    handler: handler ?? (() => Promise.resolve("Call hang-up initiated.")),
+  });
+  const task = injectGeminiToken("test-token")(
+    injectCreateAudioSession(() => factory)(() =>
+      runAgent({
+        prompt: "You are a helpful voice assistant.",
+        tools: [endCallTool],
+        maxIterations: 3,
+        timezoneIANA: "UTC",
+        transport: {
+          kind: "audio",
+          endpoint: agentEndpoint,
+          voiceName: "Charon",
+          participantName: "Caller",
+        },
+        onOutputEvent: (event) => {
+          outputEvents.push(event);
+          return Promise.resolve();
+        },
+      })
+    ),
+  )();
+  return { testEndpoint, captured, received, outputEvents, task };
+};
+
+Deno.test(
+  "runAudioTransportAgent completes in-turn closing speech after mid-utterance end_call, responds SILENT, and suppresses duplicate turns",
+  async () => {
+    const { testEndpoint, captured, received, outputEvents, task } =
+      makeEndCallHarness();
+    await new Promise((r) => setTimeout(r, 20));
+
+    captured.emitEvent({ type: "audio", chunk: makeChunk("chunk-1") });
+    captured.emitEvent({
+      type: "tool_call",
+      id: "call_end_mid",
+      name: "end_call",
+      args: { reason: "User ended conversation" },
+    });
+    captured.emitEvent({ type: "audio", chunk: makeChunk("chunk-2") });
+    captured.emitEvent({ type: "audio", chunk: makeChunk("chunk-3") });
+    captured.emitEvent({
+      type: "output_transcript",
+      text: "Goodbye, have a great evening.",
+      finished: true,
+    });
+    captured.emitEvent({ type: "turn_complete" });
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Stray duplicate turn triggered after turn_complete must be suppressed
+    captured.emitEvent({ type: "audio", chunk: makeChunk("chunk-4-dup") });
+    captured.emitEvent({
+      type: "output_transcript",
+      text: "See you later!",
+      finished: true,
+    });
+    captured.emitEvent({ type: "turn_complete" });
+    await new Promise((r) => setTimeout(r, 20));
+
+    await testEndpoint.sendData({ type: "close", from: "caller" });
+    await task;
+
+    assertEquals(captured.toolResponses.length, 1);
+    assertEquals(captured.toolResponses[0]?.scheduling, "SILENT");
+    assertEquals(receivedAudioData(received), [
+      btoa("chunk-1"),
+      btoa("chunk-2"),
+      btoa("chunk-3"),
+    ]);
+    assert(
+      received.map((m): string => m.type).includes("turn_complete"),
+      "Expected turn_complete signal on duplex after closing audio turn",
+    );
+    assertEquals(ownUtteranceTexts(outputEvents), [
+      "Goodbye, have a great evening.",
+    ]);
+  },
+);
+
+Deno.test(
+  "runAudioTransportAgent responds SILENT to end_call and suppresses duplicate turns when goodbye turn completed before end_call",
+  async () => {
+    const { testEndpoint, captured, received, outputEvents, task } =
+      makeEndCallHarness();
+    await new Promise((r) => setTimeout(r, 20));
+
+    captured.emitEvent({ type: "audio", chunk: makeChunk("bye-1") });
+    captured.emitEvent({
+      type: "output_transcript",
+      text: "Have a great time!",
+      finished: true,
+    });
+    captured.emitEvent({ type: "turn_complete" });
+    await new Promise((r) => setTimeout(r, 20));
+
+    captured.emitEvent({
+      type: "tool_call",
+      id: "call_end_after",
+      name: "end_call",
+      args: { reason: "Goodbye completed" },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    captured.emitEvent({ type: "audio", chunk: makeChunk("bye-2-dup") });
+    captured.emitEvent({
+      type: "output_transcript",
+      text: "Bye again!",
+      finished: true,
+    });
+    captured.emitEvent({ type: "turn_complete" });
+    await new Promise((r) => setTimeout(r, 20));
+
+    await testEndpoint.sendData({ type: "close", from: "caller" });
+    await task;
+
+    assertEquals(captured.toolResponses.length, 1);
+    assertEquals(captured.toolResponses[0]?.scheduling, "SILENT");
+    assertEquals(receivedAudioData(received), [btoa("bye-1")]);
+    assert(
+      received.map((m): string => m.type).includes("turn_complete"),
+      "Expected turn_complete signal on duplex",
+    );
+    assertEquals(ownUtteranceTexts(outputEvents), ["Have a great time!"]);
+  },
+);
+
+Deno.test(
+  "runAudioTransportAgent uses WHEN_IDLE and allows one closing turn when end_call follows caller speech, barge-in, or tool error",
+  async () => {
+    // Sub-case A: prior turn -> caller speech -> silent end_call -> one closing turn allowed, third turn suppressed
+    {
+      const { testEndpoint, captured, received, outputEvents, task } =
+        makeEndCallHarness();
+      await new Promise((r) => setTimeout(r, 20));
+
+      captured.emitEvent({ type: "audio", chunk: makeChunk("prior-1") });
+      captured.emitEvent({
+        type: "output_transcript",
+        text: "Sure, here are the details.",
+        finished: true,
+      });
+      captured.emitEvent({ type: "turn_complete" });
+      captured.emitEvent({
+        type: "input_transcript",
+        text: "Okay, goodbye.",
+        finished: true,
+      });
+      captured.emitEvent({
+        type: "tool_call",
+        id: "call_end_silent_a",
+        name: "end_call",
+        args: { reason: "Caller said goodbye" },
+      });
+      await new Promise((r) => setTimeout(r, 20));
+
+      captured.emitEvent({ type: "audio", chunk: makeChunk("closing-1") });
+      captured.emitEvent({
+        type: "output_transcript",
+        text: "Take care!",
+        finished: true,
+      });
+      captured.emitEvent({ type: "turn_complete" });
+      await new Promise((r) => setTimeout(r, 20));
+
+      captured.emitEvent({ type: "audio", chunk: makeChunk("extra-turn-3") });
+      captured.emitEvent({
+        type: "output_transcript",
+        text: "Still here?",
+        finished: true,
+      });
+      captured.emitEvent({ type: "turn_complete" });
+      await new Promise((r) => setTimeout(r, 20));
+
+      await testEndpoint.sendData({ type: "close", from: "caller" });
+      await task;
+
+      assert(
+        received.map((m): string => m.type).includes("user_speech"),
+        "Expected user_speech signal on duplex when caller spoke after a completed model audio turn",
+      );
+      assertEquals(captured.toolResponses[0]?.scheduling, "WHEN_IDLE");
+      assertEquals(receivedAudioData(received), [
+        btoa("prior-1"),
+        btoa("closing-1"),
+      ]);
+      assertEquals(ownUtteranceTexts(outputEvents), [
+        "Sure, here are the details.",
+        "Take care!",
+      ]);
+    }
+
+    // Sub-case B: prior turn -> barge-in interrupted -> silent end_call -> one closing turn allowed
+    {
+      const { testEndpoint, captured, received, outputEvents, task } =
+        makeEndCallHarness();
+      await new Promise((r) => setTimeout(r, 20));
+
+      captured.emitEvent({ type: "audio", chunk: makeChunk("barge-prior") });
+      captured.emitEvent({ type: "interrupted" });
+      captured.emitEvent({
+        type: "tool_call",
+        id: "call_end_silent_b",
+        name: "end_call",
+        args: { reason: "Caller interrupted to end call" },
+      });
+      await new Promise((r) => setTimeout(r, 20));
+
+      captured.emitEvent({ type: "audio", chunk: makeChunk("barge-closing") });
+      captured.emitEvent({
+        type: "output_transcript",
+        text: "Talk soon!",
+        finished: true,
+      });
+      captured.emitEvent({ type: "turn_complete" });
+      await new Promise((r) => setTimeout(r, 20));
+
+      await testEndpoint.sendData({ type: "close", from: "caller" });
+      await task;
+
+      assertEquals(captured.toolResponses[0]?.scheduling, "WHEN_IDLE");
+      assertEquals(receivedAudioData(received), [
+        btoa("barge-prior"),
+        btoa("barge-closing"),
+      ]);
+      assertEquals(ownUtteranceTexts(outputEvents), ["Talk soon!"]);
+    }
+
+    // Sub-case C: end_call returns Error -> WHEN_IDLE and subsequent turns NOT suppressed
+    {
+      const { testEndpoint, captured, received, outputEvents, task } =
+        makeEndCallHarness(() =>
+          Promise.resolve("Error: reason must not be empty.")
+        );
+      await new Promise((r) => setTimeout(r, 20));
+
+      captured.emitEvent({ type: "audio", chunk: makeChunk("err-turn-1") });
+      captured.emitEvent({
+        type: "tool_call",
+        id: "call_end_err",
+        name: "end_call",
+        args: { reason: "" },
+      });
+      captured.emitEvent({ type: "turn_complete" });
+      await new Promise((r) => setTimeout(r, 20));
+
+      captured.emitEvent({ type: "audio", chunk: makeChunk("err-turn-2") });
+      captured.emitEvent({
+        type: "output_transcript",
+        text: "Continuing the call normally.",
+        finished: true,
+      });
+      captured.emitEvent({ type: "turn_complete" });
+      await new Promise((r) => setTimeout(r, 20));
+
+      await testEndpoint.sendData({ type: "close", from: "caller" });
+      await task;
+
+      assertEquals(captured.toolResponses[0]?.scheduling, "WHEN_IDLE");
+      assertEquals(receivedAudioData(received), [
+        btoa("err-turn-1"),
+        btoa("err-turn-2"),
+      ]);
+      assertEquals(ownUtteranceTexts(outputEvents), [
+        "Continuing the call normally.",
+      ]);
+    }
   },
 );

@@ -146,6 +146,8 @@ type SessionEventCallbacks = {
   onAudio: (chunk: LiveAudioChunk) => void;
   onUtterance: (text: string) => void;
   onFlush: () => void;
+  onTurnComplete?: () => void;
+  onInputTranscript?: () => void;
   onTurnOutput: (
     sessionOutput: AudioSessionEvent[],
     wasInterrupted: boolean,
@@ -210,6 +212,9 @@ export const makeSessionEventHandler = (
         scheduleDebouncedFlush();
       }
     }
+    if (event.type === "input_transcript") {
+      callbacks.onInputTranscript?.();
+    }
     turnEvents.push(event);
     if (event.type === "output_transcript") {
       if (isNoResponseText(event.text)) {
@@ -252,6 +257,9 @@ export const makeSessionEventHandler = (
       const sessionOutput = turnEvents;
       turnEvents = [];
       callbacks.onTurnOutput(sessionOutput, interrupted);
+      if (event.type === "turn_complete") {
+        callbacks.onTurnComplete?.();
+      }
       if (event.type !== "tool_call") {
         interrupted = false;
         latestOutputTranscript = "";
@@ -288,6 +296,74 @@ export const emitSpokenUtteranceIfOpen = (
 const audioToolTimeoutMs = 60_000;
 const closeToolDrainTimeoutMs = 15_000;
 const terminalCallToolName = "end_call";
+
+type AudioClosingTracker = {
+  onModelAudio: () => boolean;
+  onModelUtterance: () => boolean;
+  onInputTranscript: () => boolean;
+  onFlush: () => boolean;
+  onTurnComplete: () => { hadAudio: boolean };
+  onTerminalToolResult: (result: unknown) => "SILENT" | "WHEN_IDLE";
+};
+
+const isToolErrorResult = (result: unknown): boolean =>
+  typeof result === "string" && result.startsWith("Error:");
+
+const createAudioClosingTracker = (): AudioClosingTracker => {
+  const state = {
+    currentTurnHasAudio: false,
+    completedAudioTurnSinceUserInput: false,
+    terminalCallActive: false,
+    suppressSubsequentTurns: false,
+  };
+  return {
+    onModelAudio: () => {
+      if (state.suppressSubsequentTurns) return false;
+      state.currentTurnHasAudio = true;
+      return true;
+    },
+    onModelUtterance: () => !state.suppressSubsequentTurns,
+    onInputTranscript: () => {
+      if (
+        state.currentTurnHasAudio || !state.completedAudioTurnSinceUserInput
+      ) {
+        return false;
+      }
+      state.completedAudioTurnSinceUserInput = false;
+      return true;
+    },
+    onFlush: () => {
+      if (state.suppressSubsequentTurns) return false;
+      state.currentTurnHasAudio = false;
+      state.completedAudioTurnSinceUserInput = false;
+      return true;
+    },
+    onTurnComplete: () => {
+      const hadAudio = state.currentTurnHasAudio;
+      state.currentTurnHasAudio = false;
+      if (hadAudio) {
+        state.completedAudioTurnSinceUserInput = true;
+        if (state.terminalCallActive) {
+          state.suppressSubsequentTurns = true;
+        }
+      }
+      return { hadAudio };
+    },
+    onTerminalToolResult: (result) => {
+      if (isToolErrorResult(result)) return "WHEN_IDLE";
+      state.terminalCallActive = true;
+      if (
+        !state.currentTurnHasAudio && state.completedAudioTurnSinceUserInput
+      ) {
+        state.suppressSubsequentTurns = true;
+      }
+      return state.currentTurnHasAudio ||
+          state.completedAudioTurnSinceUserInput
+        ? "SILENT"
+        : "WHEN_IDLE";
+    },
+  };
+};
 
 type AudioToolCoordinator = {
   trackNonTerminal: (promise: Promise<void>) => Promise<void>;
@@ -363,6 +439,7 @@ const runToolCallBatch = async (
   skills: Skill[],
   outputEvent: (event: HistoryEvent) => Promise<void>,
   scratchPad?: AgentSpec["toolOutputScratchPad"],
+  closingTracker?: AudioClosingTracker,
 ) => {
   if (toolCalls.length === 0) return;
   const geminiIdByHistoryId = new Map<string, string>();
@@ -395,16 +472,19 @@ const runToolCallBatch = async (
               respondedGeminiIds.add(id);
               const toolCall = toolCalls.find((e) => e.id === id);
               const name = toolCall ? toolCall.name : "unknown";
+              const scheduling = name === terminalCallToolName && closingTracker
+                ? closingTracker.onTerminalToolResult(event.result)
+                : "WHEN_IDLE";
               console.log(
                 `[audio-tool] tool result for ${name} after ${
                   Date.now() - startTime
-                }ms, responding to Gemini`,
+                }ms, responding to Gemini (scheduling=${scheduling})`,
               );
               session.respondToToolCall({
                 id,
                 name,
                 response: { result: event.result },
-                scheduling: "WHEN_IDLE",
+                scheduling,
               });
             }
           },
@@ -449,6 +529,7 @@ const resolveToolCalls = async (
   scratchPad?: AgentSpec["toolOutputScratchPad"],
   coordinator?: AudioToolCoordinator,
   isClosed?: () => boolean,
+  closingTracker?: AudioClosingTracker,
 ) => {
   const toolCalls = sessionOutput.filter(
     (e): e is Extract<AudioSessionEvent, { type: "tool_call" }> =>
@@ -469,6 +550,7 @@ const resolveToolCalls = async (
       skills,
       outputEvent,
       scratchPad,
+      closingTracker,
     );
     await (coordinator
       ? coordinator.trackNonTerminal(nonTerminalRun)
@@ -487,6 +569,7 @@ const resolveToolCalls = async (
         skills,
         outputEvent,
         scratchPad,
+        closingTracker,
       );
     };
     const terminalRun = runTerminal();
@@ -743,9 +826,10 @@ const createSessionConfig = (
   historyPrompt: string = "",
 ): AudioSessionConfig => {
   const generation = state.sessionGeneration;
+  const closingTracker = createAudioClosingTracker();
   const sessionHandler = makeSessionEventHandler({
     onAudio: (chunk) => {
-      if (state.isReconnecting) return;
+      if (state.isReconnecting || !closingTracker.onModelAudio()) return;
       if (!state.loggedFirstAudioOut) {
         state.loggedFirstAudioOut = true;
         state.reconnectTimestamps = [];
@@ -761,6 +845,7 @@ const createSessionConfig = (
       });
     },
     onUtterance: (text) => {
+      if (!closingTracker.onModelUtterance()) return;
       emitSpokenUtteranceIfOpen(
         text,
         state.isClosed,
@@ -775,11 +860,32 @@ const createSessionConfig = (
       // });
     },
     onFlush: () => {
-      if (state.isReconnecting) return;
+      if (state.isReconnecting || !closingTracker.onFlush()) return;
       void endpoint.sendData({
         type: "flush",
         from: spec.transport.participantName,
       });
+    },
+    onInputTranscript: () => {
+      if (
+        !state.isReconnecting &&
+        !state.isClosed &&
+        closingTracker.onInputTranscript()
+      ) {
+        void endpoint.sendData({
+          type: "user_speech",
+          from: spec.transport.participantName,
+        });
+      }
+    },
+    onTurnComplete: () => {
+      const { hadAudio } = closingTracker.onTurnComplete();
+      if (hadAudio && !state.isReconnecting && !state.isClosed) {
+        void endpoint.sendData({
+          type: "turn_complete",
+          from: spec.transport.participantName,
+        });
+      }
     },
     onTurnOutput: (sessionOutput, wasInterrupted) => {
       if (state.isReconnecting) return;
@@ -793,6 +899,7 @@ const createSessionConfig = (
         wasInterrupted,
         state.toolCoordinator,
         () => state.isClosed,
+        closingTracker,
       ).catch((e) => console.error("processTurnOutput error:", e));
     },
   });
@@ -833,6 +940,7 @@ const processTurnOutput = async (
   wasInterrupted: boolean,
   toolCoordinator?: AudioToolCoordinator,
   isClosed?: () => boolean,
+  closingTracker?: AudioClosingTracker,
 ) => {
   const safeEmit = safeOutputEvent(outputEvent);
   const heard = transcriptOf(sessionOutput, "input_transcript");
@@ -857,6 +965,7 @@ const processTurnOutput = async (
     spec.toolOutputScratchPad,
     toolCoordinator,
     isClosed,
+    closingTracker,
   );
 };
 

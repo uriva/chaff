@@ -7,7 +7,9 @@ export type DuplexMessage =
     from: string;
   }
   | { type: "close"; from: string }
-  | { type: "flush"; from: string };
+  | { type: "flush"; from: string }
+  | { type: "turn_complete"; from: string }
+  | { type: "user_speech"; from: string };
 
 export type DuplexEndpoint = {
   sendData: (message: DuplexMessage) => Promise<void>;
