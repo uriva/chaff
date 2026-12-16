@@ -508,9 +508,18 @@ Deno.test("runAgent with provider: 'meta' runs multi-turn tool loop, replays enc
   assertEquals(ownUtterances.length, 1);
   assertEquals(ownUtterances[0].text, "The sum is 5.");
 
-  // Also check [no response] -> do_nothing
-  const silentResult = await pipe(
+  // Also check [no response] -> do_nothing via runAgent
+  const silentHistory: HistoryEvent[] = [
+    participantUtteranceTurn({ name: "Bob", text: "ok" }),
+  ];
+  await pipe(
     injectMetadataStore(noopMetadataStore),
+    injectMetaToken("test-meta-key"),
+    injectAccessHistory(() => Promise.resolve(silentHistory)),
+    injectOutputEvent((event) => {
+      silentHistory.push(event);
+      return Promise.resolve();
+    }),
     injectMetaResponse(() =>
       Promise.resolve({
         id: "resp_silent",
@@ -523,18 +532,26 @@ Deno.test("runAgent with provider: 'meta' runs multi-turn tool loop, replays enc
       })
     ),
   )(() =>
-    metaAgentCaller({
+    runAgent({
       provider: "meta",
       prompt: "Stay silent if nothing to say.",
       tools: [],
-      maxIterations: 1,
+      maxIterations: 2,
       disableStreaming: true,
       timezoneIANA: "UTC",
-    })([participantUtteranceTurn({ name: "Bob", text: "ok" })])
+      enableCleanActiveMemory: false,
+      enableHistorySearch: false,
+    })
   )();
 
-  assertEquals(silentResult.length, 1);
-  assertEquals(silentResult[0].type, "do_nothing");
+  assertEquals(
+    silentHistory.filter((e) => e.type === "do_nothing").length,
+    1,
+  );
+  assertEquals(
+    silentHistory.filter((e) => e.type === "own_utterance").length,
+    0,
+  );
 });
 
 Deno.test("metaAgentCaller drops oldest half and retries on Meta context-window-exceeded 400", async () => {

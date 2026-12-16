@@ -508,12 +508,14 @@ export {
 } from "./src/deepseekJson.ts";
 export {
   accessOpenRouterAutoCostTier,
+  accessOpenRouterAutoExcludedModels,
   accessOpenRouterMaxPrice,
   accessOpenRouterModel,
   accessOpenRouterSttModel,
   autoRouterPluginsForModel,
   hasOpenRouterToken,
   injectOpenRouterAutoCostTier,
+  injectOpenRouterAutoExcludedModels,
   injectOpenRouterBaseUrl,
   injectOpenRouterMaxPrice,
   injectOpenRouterModel,

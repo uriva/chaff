@@ -1032,8 +1032,7 @@ const didNothing = (parts: DeepSeekOutputPart[]): boolean =>
   parts.length === 0 ||
   (parts.length === 1 &&
     parts[0].type === "text" &&
-    (!parts[0].text.replace(/[\s\u200B\u200C\u200D\uFEFF\u200E\u200F]/g, "") ||
-      parts[0].text.trim().toLowerCase() === noResponseTag));
+    !parts[0].text.replace(/[\s\u200B\u200C\u200D\uFEFF\u200E\u200F]/g, ""));
 
 const storeDeepSeekMetadata = (eventId: string, metadata: DeepSeekMetadata) =>
   accessMetadataStore().set(eventId, metadata).catch((e) => {

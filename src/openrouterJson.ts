@@ -289,6 +289,19 @@ export const accessOpenRouterAutoCostTier = ():
   | OpenRouterAutoCostTier
   | undefined => openrouterAutoCostTierInjection.access();
 
+const openrouterAutoExcludedModelsInjection: Injection<
+  () => readonly string[] | undefined
+> = context((): readonly string[] | undefined => undefined);
+
+export const injectOpenRouterAutoExcludedModels = (
+  excludedModels: readonly string[] | undefined,
+): Injector =>
+  openrouterAutoExcludedModelsInjection.inject(() => excludedModels);
+
+export const accessOpenRouterAutoExcludedModels = ():
+  | readonly string[]
+  | undefined => openrouterAutoExcludedModelsInjection.access();
+
 const openrouterMaxPriceInjection: Injection<
   () => OpenRouterProviderMaxPrice | undefined
 > = context((): OpenRouterProviderMaxPrice | undefined => undefined);
@@ -321,15 +334,23 @@ export const openrouterProviderForMaxPrice = (
 export const autoRouterPluginsForModel = (
   model: string,
   costTier?: OpenRouterAutoCostTier,
+  excludedModels?: readonly string[],
 ): OpenRouterAutoRouterPlugin[] => {
-  if (!costTier) return [];
-  if (model === "openrouter/auto") {
-    return [{ id: "auto-router", cost_tier: costTier }];
-  }
-  if (model === "openrouter/auto-beta") {
-    return [{ id: "auto-beta-router", cost_tier: costTier }];
-  }
-  return [];
+  const excluded = (excludedModels ?? [])
+    .map((m) => m.trim())
+    .filter(Boolean);
+  if (!costTier && empty(excluded)) return [];
+  const id = model === "openrouter/auto"
+    ? "auto-router"
+    : model === "openrouter/auto-beta"
+    ? "auto-beta-router"
+    : undefined;
+  if (!id) return [];
+  return [{
+    id,
+    ...(costTier ? { cost_tier: costTier } : {}),
+    ...(empty(excluded) ? {} : { excluded_models: excluded }),
+  }];
 };
 
 export const hasOpenRouterToken = (): boolean => {
@@ -852,6 +873,7 @@ export const openrouterGenJsonFromConvo = async <T extends ZodType>(
   const plugins = autoRouterPluginsForModel(
     model,
     accessOpenRouterAutoCostTier(),
+    accessOpenRouterAutoExcludedModels(),
   );
   const provider = openrouterProviderForMaxPrice(accessOpenRouterMaxPrice());
 

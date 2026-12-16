@@ -10,6 +10,7 @@ import {
   injectCacher,
   injectMetadataStore,
   injectOpenRouterAutoCostTier,
+  injectOpenRouterAutoExcludedModels,
   injectOpenRouterMaxPrice,
   injectOpenRouterModel,
   injectOpenRouterResponse,
@@ -150,6 +151,54 @@ Deno.test("buildOpenRouterReq defaults to openrouter/auto, stateless mode, maps 
   assertEquals(autoRouterPluginsForModel("openrouter/auto-beta", "medium"), [
     { id: "auto-beta-router", cost_tier: "medium" },
   ]);
+  assertEquals(
+    autoRouterPluginsForModel("openrouter/auto", "low", [
+      " example/bad-model ",
+      "   ",
+    ]),
+    [{
+      id: "auto-router",
+      cost_tier: "low",
+      excluded_models: ["example/bad-model"],
+    }],
+  );
+  assertEquals(
+    autoRouterPluginsForModel("openrouter/auto", undefined, [
+      "example/bad-model",
+    ]),
+    [{
+      id: "auto-router",
+      excluded_models: ["example/bad-model"],
+    }],
+  );
+  assertEquals(
+    autoRouterPluginsForModel("openrouter/auto", undefined, ["  ", ""]),
+    [],
+  );
+  assertEquals(
+    autoRouterPluginsForModel("openai/gpt-6-luna", "low", [
+      "example/bad-model",
+    ]),
+    [],
+  );
+
+  const excludedReq = await pipe(
+    injectOpenRouterAutoCostTier("low"),
+    injectOpenRouterAutoExcludedModels(["example/bad-model"]),
+  )(async () =>
+    await buildOpenRouterReq(
+      "You are helpful.",
+      [weatherTool],
+      undefined,
+      "UTC",
+      undefined,
+    )(events)
+  )();
+  assertEquals(excludedReq.plugins, [{
+    id: "auto-router",
+    cost_tier: "low",
+    excluded_models: ["example/bad-model"],
+  }]);
 });
 
 Deno.test("buildOpenRouterReq replays reasoning items once per response, scopes metadata to openrouter, tags commentary, and pairs tool outputs", async () => {
@@ -447,11 +496,30 @@ Deno.test("openrouterAgentCaller handles disableStreaming and [no response]", as
     disableStreaming: true,
   });
 
-  const out = await pipe(
+  const emptyOut = await pipe(
     injectMetadataStore(noopMetadataStore),
     injectOpenRouterResponse((): Promise<OpenRouterResponseObject> =>
       Promise.resolve({
-        id: "gen-quiet",
+        id: "gen-empty",
+        model: "openai/gpt-6-luna",
+        status: "completed",
+        output: [{
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: "   " }],
+        }],
+      })
+    ),
+  )(() => caller(events))();
+
+  assertEquals(emptyOut.length, 1);
+  assertEquals(emptyOut[0].type, "do_nothing");
+
+  const taggedOut = await pipe(
+    injectMetadataStore(noopMetadataStore),
+    injectOpenRouterResponse((): Promise<OpenRouterResponseObject> =>
+      Promise.resolve({
+        id: "gen-tagged",
         model: "openai/gpt-6-luna",
         status: "completed",
         output: [{
@@ -463,8 +531,53 @@ Deno.test("openrouterAgentCaller handles disableStreaming and [no response]", as
     ),
   )(() => caller(events))();
 
-  assertEquals(out.length, 1);
-  assertEquals(out[0].type, "do_nothing");
+  assertEquals(taggedOut.length, 1);
+  assertEquals(taggedOut[0].type, "own_utterance");
+
+  const agentHistory: HistoryEvent[] = [
+    participantUtteranceTurn({ name: "User", text: "ok" }),
+  ];
+  const agentCalls: OpenRouterResponseRequest[] = [];
+  await pipe(
+    injectMetadataStore(noopMetadataStore),
+    injectOpenRouterToken("test-or-key"),
+    injectAccessHistory(() => Promise.resolve(agentHistory)),
+    injectOutputEvent((event) => {
+      agentHistory.push(event);
+      return Promise.resolve();
+    }),
+    injectOpenRouterResponse((req): Promise<OpenRouterResponseObject> => {
+      agentCalls.push(req);
+      return Promise.resolve({
+        id: "gen-quiet",
+        model: "openai/gpt-6-luna",
+        status: "completed",
+        output: [{
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: noResponseTag }],
+        }],
+      });
+    }),
+  )(() =>
+    runAgent({
+      provider: "openrouter",
+      prompt: "Be quiet if nothing to say.",
+      tools: [],
+      maxIterations: 2,
+      disableStreaming: true,
+      timezoneIANA: "UTC",
+      enableCleanActiveMemory: false,
+      enableHistorySearch: false,
+    })
+  )();
+
+  assertEquals(agentCalls.length, 1);
+  assertEquals(agentHistory.filter((e) => e.type === "do_nothing").length, 1);
+  assertEquals(
+    agentHistory.filter((e) => e.type === "own_utterance").length,
+    0,
+  );
 });
 
 Deno.test("genJson with provider='openrouter' sends json_schema and attaches auto-router cost_tier", async () => {
@@ -475,6 +588,7 @@ Deno.test("genJson with provider='openrouter' sends json_schema and attaches aut
   const result = await pipe(
     injectCacher(memoryCacher(cacheStore)),
     injectOpenRouterAutoCostTier("low"),
+    injectOpenRouterAutoExcludedModels(["example/bad-model"]),
     injectOpenRouterResponse((req): Promise<OpenRouterResponseObject> => {
       capturedReqs.push(req);
       return Promise.resolve({
@@ -505,6 +619,7 @@ Deno.test("genJson with provider='openrouter' sends json_schema and attaches aut
   assertEquals(capturedReqs[0].plugins, [{
     id: "auto-router",
     cost_tier: "low",
+    excluded_models: ["example/bad-model"],
   }]);
   assertEquals(capturedReqs[0].reasoning, { effort: "low" });
   assertEquals(capturedReqs[0].text?.format.type, "json_schema");
@@ -1391,4 +1506,96 @@ Deno.test("runAgent with streaming OpenRouter routes phase='commentary' deltas t
   const utterances = history.filter((e) => e.type === "own_utterance");
   assertEquals(utterances.length, 1);
   assertEquals(utterances[0].text, "Status is ok.");
+});
+
+Deno.test("runAgent with provider='openrouter' exits in 1 call on [no response] after tool_result (plain and with reasoning)", async () => {
+  const sendTool = tool({
+    name: "send_notice",
+    description: "Send a notice.",
+    parameters: z.object({}),
+    handler: () => Promise.resolve("Message delivered."),
+  });
+
+  const assertSingleCallExit = async (
+    includeReasoning: boolean,
+    withPriorUtterance: boolean,
+  ) => {
+    const history: HistoryEvent[] = [
+      participantUtteranceTurn({ name: "User", text: "Send the update." }),
+      toolUseTurn({ name: "send_notice", args: {}, id: "call_notice_1" }),
+      ...(withPriorUtterance
+        ? [ownUtteranceTurn("Formatted update delivered.")]
+        : []),
+      toolResultTurn({
+        toolCallId: "call_notice_1",
+        result: "Message delivered.",
+      }),
+    ];
+    const capturedReqs: OpenRouterResponseRequest[] = [];
+
+    await pipe(
+      injectMetadataStore(noopMetadataStore),
+      injectOpenRouterToken("test-or-key"),
+      injectAccessHistory(() => Promise.resolve(history)),
+      injectOutputEvent((event) => {
+        history.push(event);
+        return Promise.resolve();
+      }),
+      injectOpenRouterResponse((req): Promise<OpenRouterResponseObject> => {
+        capturedReqs.push(req);
+        return Promise.resolve({
+          id: `gen-noresp-${includeReasoning}-${withPriorUtterance}`,
+          model: "openai/gpt-6-luna",
+          status: "completed",
+          output: [
+            ...(includeReasoning
+              ? [{
+                type: "reasoning" as const,
+                id: "rs_noresp_1",
+                content: [{
+                  type: "reasoning_text" as const,
+                  text: "Delivery already finished, stay silent.",
+                }],
+              }]
+              : []),
+            {
+              type: "message",
+              role: "assistant",
+              content: [{ type: "output_text", text: noResponseTag }],
+            },
+          ],
+        });
+      }),
+    )(() =>
+      runAgent({
+        provider: "openrouter",
+        prompt: "After sending a notice, output [no response].",
+        tools: [sendTool],
+        maxIterations: 4,
+        disableStreaming: true,
+        timezoneIANA: "UTC",
+        enableCleanActiveMemory: false,
+        enableHistorySearch: false,
+      })
+    )();
+
+    assertEquals(
+      capturedReqs.length,
+      1,
+      `Expected 1 OpenRouter call (reasoning=${includeReasoning}, priorUtterance=${withPriorUtterance}), got ${capturedReqs.length}`,
+    );
+    assertEquals(
+      history.filter((e) => e.type === "do_nothing").length,
+      1,
+    );
+    assertEquals(
+      history.filter((e) => e.type === "own_utterance").length,
+      withPriorUtterance ? 1 : 0,
+    );
+  };
+
+  await assertSingleCallExit(false, false);
+  await assertSingleCallExit(true, false);
+  await assertSingleCallExit(false, true);
+  await assertSingleCallExit(true, true);
 });

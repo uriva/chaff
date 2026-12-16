@@ -414,9 +414,18 @@ Deno.test("deepseekAgentCaller handles noResponseTag, context-limit retry, genJs
   const store: Record<string, unknown> = {};
   let overflowAttempt = 0;
 
-  const doNothingRes = await pipe(
+  const noResponseHistory: HistoryEvent[] = [
+    participantUtteranceTurn({ name: "Alice", text: "ok" }),
+  ];
+
+  await pipe(
     injectDeepSeekToken("test-ds-token"),
     injectMetadataStore(noopMetadataStore),
+    injectAccessHistory(() => Promise.resolve(noResponseHistory)),
+    injectOutputEvent((event) => {
+      noResponseHistory.push(event);
+      return Promise.resolve();
+    }),
     injectTokenUsage((usage, model) => {
       usageRecords.push({ usage, model });
       return Promise.resolve();
@@ -442,17 +451,26 @@ Deno.test("deepseekAgentCaller handles noResponseTag, context-limit retry, genJs
       })
     ),
   )(() =>
-    deepseekAgentCaller({
+    runAgent({
       provider: "deepseek",
       prompt: "Test",
       tools: [],
       timezoneIANA: "UTC",
       maxIterations: 5,
       disableStreaming: true,
-    })([participantUtteranceTurn({ name: "Alice", text: "ok" })])
+      enableCleanActiveMemory: false,
+      enableHistorySearch: false,
+    })
   )();
 
-  assertEquals(doNothingRes[0]?.type, "do_nothing");
+  assertEquals(
+    noResponseHistory.filter((e) => e.type === "do_nothing").length,
+    1,
+  );
+  assertEquals(
+    noResponseHistory.filter((e) => e.type === "own_utterance").length,
+    0,
+  );
   assertEquals(usageRecords, [
     {
       model: deepseekModelVersion,

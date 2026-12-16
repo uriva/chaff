@@ -35,6 +35,7 @@ import {
 import { internalThoughtRegex } from "./jsonThought.ts";
 import {
   accessOpenRouterAutoCostTier,
+  accessOpenRouterAutoExcludedModels,
   accessOpenRouterMaxPrice,
   accessOpenRouterModel,
   accessOpenRouterResponse,
@@ -42,6 +43,7 @@ import {
   attachmentsToOpenRouterParts,
   autoRouterPluginsForModel,
   injectOpenRouterAutoCostTier,
+  injectOpenRouterAutoExcludedModels,
   injectOpenRouterBaseUrl,
   injectOpenRouterMaxPrice,
   injectOpenRouterModel,
@@ -63,6 +65,7 @@ import { isRetryableError, normalizeError } from "./utils.ts";
 
 export {
   injectOpenRouterAutoCostTier,
+  injectOpenRouterAutoExcludedModels,
   injectOpenRouterBaseUrl,
   injectOpenRouterMaxPrice,
   injectOpenRouterModel,
@@ -786,6 +789,7 @@ async (
   const plugins = autoRouterPluginsForModel(
     model,
     accessOpenRouterAutoCostTier(),
+    accessOpenRouterAutoExcludedModels(),
   );
   const provider = openrouterProviderForMaxPrice(accessOpenRouterMaxPrice());
 
@@ -1176,8 +1180,7 @@ const didNothing = (parts: OpenRouterOutputPart[]): boolean =>
   parts.length === 0 ||
   (parts.length === 1 &&
     parts[0].type === "text" &&
-    (!parts[0].text.replace(/[\s\u200B\u200C\u200D\uFEFF\u200E\u200F]/g, "") ||
-      parts[0].text.trim().toLowerCase() === noResponseTag));
+    !parts[0].text.replace(/[\s\u200B\u200C\u200D\uFEFF\u200E\u200F]/g, ""));
 
 const storeOpenRouterMetadata = (
   eventId: string,
