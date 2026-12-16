@@ -17,13 +17,13 @@ import {
 } from "../src/audioTransportAgent.ts";
 
 Deno.test(
-  "defaultLiveModel targets Gemini 4 Live and buildLiveSetupMessage routes preset vs replicated voice IDs",
+  "defaultLiveModel targets Gemini Live 1 and buildLiveSetupMessage routes preset vs replicated voice IDs",
   () => {
-    assertEquals(defaultLiveModel, "models/gemini-4-live");
+    assertEquals(defaultLiveModel, "models/gemini-live-1");
     const presetSetup = JSON.parse(
       buildLiveSetupMessage({ voiceName: "ar-001-training-12" }),
     );
-    assertEquals(presetSetup.setup.model, "models/gemini-4-live");
+    assertEquals(presetSetup.setup.model, "models/gemini-live-1");
     assertEquals(
       presetSetup.setup.generationConfig.speechConfig.voiceConfig,
       { prebuiltVoiceConfig: { voiceName: "ar-001-training-12" } },
@@ -65,7 +65,7 @@ Deno.test(
 );
 
 Deno.test(
-  "toolsToDeclarations configures tools with NON_BLOCKING behavior for Gemini Live 4",
+  "toolsToDeclarations configures tools with NON_BLOCKING behavior for Gemini Live 1",
   () => {
     const testTool = tool({
       name: "get_weather",
@@ -143,7 +143,7 @@ Deno.test(
 );
 
 Deno.test(
-  "AudioSession supports mid-session sendContextUpdate on Gemini 4 Live",
+  "AudioSession supports mid-session sendContextUpdate on Gemini Live 1",
   async () => {
     const apiKey = Deno.env.get("GEMINI_API_KEY");
     if (!apiKey) throw new Error("GEMINI_API_KEY is required");

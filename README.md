@@ -23,7 +23,7 @@ Website: **[chaff.uriv.me](https://chaff.uriv.me)**
   execution time budgets.
 - **One harness for IM and real-time voice:** The exact same `AgentSpec`, tools,
   skills, and history run across text/IM (Gemini, Anthropic, Kimi with automatic
-  timeout cooldowns and safety-block fallback) and full-duplex `gemini-4-live`
+  timeout cooldowns and safety-block fallback) and full-duplex `gemini-live-1`
   voice and telephony (`transport: { kind: "audio" }`) with barge-in, 8kHz/16kHz
   PCM passthrough, mid-call `deferredSkills` hot-loading, and in-flight tool
   draining before hangup.

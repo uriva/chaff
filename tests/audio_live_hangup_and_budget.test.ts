@@ -294,7 +294,7 @@ Deno.test(
     )();
 
     await new Promise((r) => setTimeout(r, 20));
-    // Simulate Gemini 4 Live emitting sendGmailEmail and end_call as two rapid consecutive toolCall frames
+    // Simulate Gemini Live 1 emitting sendGmailEmail and end_call as two rapid consecutive toolCall frames
     captured.emitEvent({
       type: "tool_call",
       id: "call_email_1",

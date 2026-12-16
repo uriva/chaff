@@ -69,7 +69,7 @@ type PendingTurn = {
   timeout: number;
 };
 
-export const defaultLiveModel = "models/gemini-4-live";
+export const defaultLiveModel = "models/gemini-live-1";
 export const defaultModel = defaultLiveModel;
 export const geminiLiveVersion = defaultLiveModel;
 const defaultTurnTimeoutMs = 45_000;
