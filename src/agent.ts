@@ -3141,7 +3141,11 @@ export type ProjectHistoryOptions = {
 };
 
 export const maxRetainedToolResultMediaEvents = 3;
+export const maxRetainedParticipantMediaEvents = 3;
 export const omittedToolMediaNoticePrefix = "[Previously viewed media omitted:";
+export const omittedParticipantMediaNoticePrefix =
+  "[Earlier user media omitted:";
+export const estimatedMediaAttachmentTokens = 1_100;
 
 const mediaAttachmentDedupeKeys = (
   attachments: MediaAttachment[],
@@ -3285,6 +3289,92 @@ export const pruneOldToolResultMedia = (
   });
 };
 
+const describeOmittedAttachment = (att: MediaAttachment): string => {
+  if (att.kind === "file") {
+    const caption = att.caption?.trim();
+    return caption && caption !== att.fileUri
+      ? `${caption} (${att.mimeType}, URL: ${att.fileUri})`
+      : `${att.fileUri} (${att.mimeType})`;
+  }
+  return `${att.caption ?? att.mimeType} (${att.mimeType})`;
+};
+
+const formatOmittedParticipantMediaNotice = (
+  attachments: MediaAttachment[],
+  maxRetained: number,
+): string =>
+  `${omittedParticipantMediaNoticePrefix} ${
+    attachments.map(describeOmittedAttachment).join(", ")
+  } — earlier attachment trimmed from active visual context to save latency/memory (only the ${maxRetained} most recent earlier user media messages remain attached at once; call ${inspectMediaUrlToolName} on the URL if you need to re-inspect it)]`;
+
+type ParticipantMediaEvent = Extract<
+  HistoryEvent,
+  { type: "participant_utterance" | "participant_edit_message" }
+>;
+
+const isParticipantMediaEvent = (
+  e: HistoryEvent,
+): e is ParticipantMediaEvent =>
+  (e.type === "participant_utterance" ||
+    e.type === "participant_edit_message") &&
+  nonempty(e.attachments ?? []);
+
+export const pruneOldParticipantMedia = (
+  events: HistoryEvent[],
+  maxRetained = maxRetainedParticipantMediaEvents,
+): HistoryEvent[] => {
+  const participantMediaIndices = events.reduce<number[]>(
+    (acc, e, idx) => (isParticipantMediaEvent(e) ? [...acc, idx] : acc),
+    [],
+  );
+  if (empty(participantMediaIndices)) return events;
+
+  const lastModelReplyIdx = events.findLastIndex(
+    (e) =>
+      e.type === "own_utterance" ||
+      e.type === "own_edit_message" ||
+      e.type === "do_nothing",
+  );
+  const seenKeys = new Set<string>();
+  const keptIndices = new Set<number>();
+  [...participantMediaIndices].reverse().forEach((idx) => {
+    const ev = events[idx];
+    if (!isParticipantMediaEvent(ev)) return;
+    const isUnreadTrailing = idx > lastModelReplyIdx;
+    const keys = mediaAttachmentDedupeKeys(ev.attachments ?? []);
+    const isSuperseded = !isUnreadTrailing &&
+      nonempty(keys) &&
+      keys.some((k) => seenKeys.has(k));
+    keys.forEach((k) => seenKeys.add(k));
+    if (
+      isUnreadTrailing ||
+      (!isSuperseded && keptIndices.size < maxRetained)
+    ) {
+      keptIndices.add(idx);
+    }
+  });
+
+  if (keptIndices.size === participantMediaIndices.length) return events;
+
+  return events.map((event, idx) => {
+    if (!isParticipantMediaEvent(event) || keptIndices.has(idx)) {
+      return event;
+    }
+    const notice = formatOmittedParticipantMediaNotice(
+      event.attachments ?? [],
+      maxRetained,
+    );
+    const nextText = event.text.includes(omittedParticipantMediaNoticePrefix)
+      ? event.text
+      : [event.text, notice].filter(Boolean).join("\n");
+    return {
+      ...event,
+      text: nextText,
+      attachments: undefined,
+    };
+  });
+};
+
 export const projectHistoryToModelContext = async ({
   rawHistory,
   timezoneIANA = "UTC",
@@ -3324,7 +3414,9 @@ export const projectHistoryToModelContext = async ({
     );
   }
 
-  const mediaPruned = pruneOldToolResultMedia(projectedEvents);
+  const mediaPruned = pruneOldParticipantMedia(
+    pruneOldToolResultMedia(projectedEvents),
+  );
 
   return normalizeHistoryForModel(mediaPruned, deferredToolNames);
 };
@@ -5611,6 +5703,25 @@ const isNativeModelThought = (e: HistoryEvent): boolean =>
   Boolean(e.modelMetadata) &&
   !(isRecord(e.modelMetadata) && e.modelMetadata.phase === "commentary");
 
+const multimodalMimePrefixes = ["image/", "audio/", "video/"];
+
+const isMultimodalMediaMimeType = (mimeType: string): boolean => {
+  const normalized = mimeType.trim().toLowerCase();
+  return multimodalMimePrefixes.some((p) => normalized.startsWith(p)) ||
+    normalized === "application/pdf";
+};
+
+const estimateAttachmentTokens = (e: HistoryEvent): number => {
+  if (!("attachments" in e) || empty(e.attachments ?? [])) return 0;
+  const counted = (e.attachments ?? []).filter((att) =>
+    (e.type !== "tool_result" ||
+      att.kind === "inline" ||
+      Boolean(att.renderInline)) &&
+    isMultimodalMediaMimeType(att.mimeType)
+  );
+  return counted.length * estimatedMediaAttachmentTokens;
+};
+
 export const estimateTokensLocal = (e: HistoryEvent): number => {
   const cached = eventTokenCache.get(e);
   if (cached !== undefined) return cached;
@@ -5622,7 +5733,8 @@ export const estimateTokensLocal = (e: HistoryEvent): number => {
       metadataTextForTokenEstimate(
         "modelMetadata" in e ? e.modelMetadata : undefined,
       ),
-    );
+    ) +
+    estimateAttachmentTokens(e);
   eventTokenCache.set(e, count);
   return count;
 };
@@ -5678,7 +5790,8 @@ export const estimateEventTokenUpperBound = (e: HistoryEvent): number =>
   eventToPlainTextLocal(e).length +
   metadataTextForTokenEstimate(
     "modelMetadata" in e ? e.modelMetadata : undefined,
-  ).length;
+  ).length +
+  estimateAttachmentTokens(e);
 
 export const estimateHistoryTokensUpperBound = (
   events: HistoryEvent[],

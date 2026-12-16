@@ -3,9 +3,14 @@ import { z } from "zod/v4";
 import { runAgent } from "../mod.ts";
 import { agentDeps } from "../test_helpers.ts";
 import {
+  estimatedMediaAttachmentTokens,
+  estimateEventTokenUpperBound,
+  estimateTokensLocal,
   type HistoryEvent,
   injectCallModel,
+  maxRetainedParticipantMediaEvents,
   maxRetainedToolResultMediaEvents,
+  omittedParticipantMediaNoticePrefix,
   omittedToolMediaNoticePrefix,
   ownUtteranceTurn,
   participantUtteranceTurn,
@@ -497,5 +502,242 @@ Deno.test("isMediaUrlAlreadyVisibleInHistory allows re-inspecting an image from 
     await isMediaUrlAlreadyVisibleInHistory(history, activeImageUrl),
     true,
     "Image from the current active session must still be treated as already visible",
+  );
+});
+
+Deno.test("projectHistoryToModelContext prunes older read participant media and updates inspect visibility", async () => {
+  const imageNames = ["u1", "u2", "u3", "u4", "u5", "u6"];
+  const rawHistory: HistoryEvent[] = [
+    ...imageNames.flatMap((name) => [
+      participantUtteranceTurn({
+        name: "user",
+        text: `Here is photo ${name}`,
+        attachments: [{
+          kind: "file",
+          mimeType: "image/jpeg",
+          fileUri: `https://storage.googleapis.com/example-bucket/${name}.jpg`,
+          caption: `${name}.jpg`,
+        }],
+      }),
+      ownUtteranceTurn(`Received ${name}.`),
+    ]),
+    participantUtteranceTurn({ name: "user", text: "Thanks, quick question" }),
+  ];
+
+  const projected = await projectHistoryToModelContext({
+    rawHistory,
+    timezoneIANA: "UTC",
+  });
+
+  const userTurns = projected.filter(
+    (e): e is Extract<HistoryEvent, { type: "participant_utterance" }> =>
+      e.type === "participant_utterance",
+  );
+  const withAttachments = userTurns.filter((e) =>
+    (e.attachments ?? []).length > 0
+  );
+  assertEquals(
+    withAttachments.length,
+    maxRetainedParticipantMediaEvents,
+    `Expected at most ${maxRetainedParticipantMediaEvents} retained earlier participant media events`,
+  );
+  assertEquals(
+    withAttachments.map((e) => e.attachments?.[0]?.caption),
+    ["u4.jpg", "u5.jpg", "u6.jpg"],
+  );
+
+  for (const name of ["u1", "u2", "u3"]) {
+    const turn = userTurns.find((e) => e.text.includes(`photo ${name}`));
+    assert(turn, `Missing turn for ${name}`);
+    assertEquals(turn.attachments ?? [], []);
+    assert(
+      turn.text.includes(omittedParticipantMediaNoticePrefix),
+      `Expected omitted participant media notice on ${name}, got: ${turn.text}`,
+    );
+    assert(
+      turn.text.includes(
+        `https://storage.googleapis.com/example-bucket/${name}.jpg`,
+      ),
+      `Expected omitted notice to retain URL for ${name}, got: ${turn.text}`,
+    );
+    assertEquals(
+      await isMediaUrlAlreadyVisibleInHistory(
+        rawHistory,
+        `https://storage.googleapis.com/example-bucket/${name}.jpg`,
+      ),
+      false,
+      `Pruned earlier user media ${name} must not report as already visible`,
+    );
+  }
+  for (const name of ["u4", "u5", "u6"]) {
+    assertEquals(
+      await isMediaUrlAlreadyVisibleInHistory(
+        rawHistory,
+        `https://storage.googleapis.com/example-bucket/${name}.jpg`,
+      ),
+      true,
+      `Retained earlier user media ${name} must still report as already visible`,
+    );
+  }
+});
+
+Deno.test("projectHistoryToModelContext keeps full unread trailing participant media burst while pruning older read turns", async () => {
+  const earlierNames = ["old1", "old2", "old3", "old4"];
+  const burstNames = ["new1", "new2", "new3", "new4", "new5"];
+  const rawHistory: HistoryEvent[] = [
+    ...earlierNames.map((name) =>
+      participantUtteranceTurn({
+        name: "user",
+        text: `Earlier ${name}`,
+        attachments: [{
+          kind: "file",
+          mimeType: "image/jpeg",
+          fileUri: `https://storage.googleapis.com/example-bucket/${name}.jpg`,
+          caption: `${name}.jpg`,
+        }],
+      })
+    ),
+    ownUtteranceTurn("Reviewed earlier photos."),
+    ...burstNames.map((name) =>
+      participantUtteranceTurn({
+        name: "user",
+        text: `Burst ${name}`,
+        attachments: [{
+          kind: "file",
+          mimeType: "image/jpeg",
+          fileUri: `https://storage.googleapis.com/example-bucket/${name}.jpg`,
+          caption: `${name}.jpg`,
+        }],
+      })
+    ),
+  ];
+
+  const projected = await projectHistoryToModelContext({
+    rawHistory,
+    timezoneIANA: "UTC",
+  });
+
+  const retainedCaptions = projected
+    .filter(
+      (e): e is Extract<HistoryEvent, { type: "participant_utterance" }> =>
+        e.type === "participant_utterance" && (e.attachments ?? []).length > 0,
+    )
+    .map((e) => e.attachments?.[0]?.caption);
+
+  assertEquals(retainedCaptions, [
+    "new1.jpg",
+    "new2.jpg",
+    "new3.jpg",
+    "new4.jpg",
+    "new5.jpg",
+  ]);
+  for (const name of earlierNames) {
+    const oldTurn = projected.find(
+      (e): e is Extract<HistoryEvent, { type: "participant_utterance" }> =>
+        e.type === "participant_utterance" &&
+        e.text.includes(`Earlier ${name}`),
+    );
+    assert(oldTurn, `Missing turn for ${name}`);
+    assertEquals(oldTurn.attachments ?? [], []);
+    assert(oldTurn.text.includes(omittedParticipantMediaNoticePrefix));
+  }
+});
+
+Deno.test("projectHistoryToModelContext deduplicates repeated earlier user media attachments", async () => {
+  const repeatedUrl =
+    "https://storage.googleapis.com/example-bucket/repeated.jpg";
+  const rawHistory: HistoryEvent[] = [
+    participantUtteranceTurn({
+      name: "user",
+      text: "First copy",
+      attachments: [{
+        kind: "file",
+        mimeType: "image/jpeg",
+        fileUri: repeatedUrl,
+        caption: "same-photo.jpg",
+      }],
+    }),
+    participantUtteranceTurn({
+      name: "user",
+      text: "Second copy",
+      attachments: [{
+        kind: "file",
+        mimeType: "image/jpeg",
+        fileUri: repeatedUrl,
+        caption: "same-photo.jpg",
+      }],
+    }),
+    ownUtteranceTurn("Got both copies."),
+    participantUtteranceTurn({ name: "user", text: "Follow up" }),
+  ];
+
+  const projected = await projectHistoryToModelContext({
+    rawHistory,
+    timezoneIANA: "UTC",
+  });
+
+  const userTurns = projected.filter(
+    (e): e is Extract<HistoryEvent, { type: "participant_utterance" }> =>
+      e.type === "participant_utterance",
+  );
+  assertEquals(userTurns[0].attachments ?? [], []);
+  assert(userTurns[0].text.includes(omittedParticipantMediaNoticePrefix));
+  assertEquals(userTurns[1].attachments?.length, 1);
+});
+
+Deno.test("estimateTokensLocal and estimateEventTokenUpperBound account for multimodal attachments consistently", () => {
+  const textOnly = participantUtteranceTurn({
+    name: "user",
+    text: "Check attached file",
+  });
+  const withTwoImages = participantUtteranceTurn({
+    name: "user",
+    text: "Check attached file",
+    attachments: [
+      {
+        kind: "file",
+        mimeType: "image/jpeg",
+        fileUri: "https://storage.googleapis.com/example-bucket/a.jpg",
+      },
+      {
+        kind: "file",
+        mimeType: "image/png",
+        fileUri: "https://storage.googleapis.com/example-bucket/b.png",
+      },
+    ],
+  });
+  const nonRenderedToolResult = toolResultTurn({
+    toolCallId: "call-non-rendered",
+    result: "Generated artifact",
+    attachments: [{
+      kind: "file",
+      mimeType: "image/png",
+      fileUri: "https://storage.googleapis.com/example-bucket/out.png",
+      renderInline: false,
+    }],
+  });
+  const plainToolResult = toolResultTurn({
+    toolCallId: "call-non-rendered",
+    result: "Generated artifact",
+  });
+
+  const deltaLocal = estimateTokensLocal(withTwoImages) -
+    estimateTokensLocal(textOnly);
+  assert(
+    deltaLocal >= 2 * estimatedMediaAttachmentTokens,
+    `Expected multimodal attachment token delta >= ${
+      2 * estimatedMediaAttachmentTokens
+    }, got ${deltaLocal}`,
+  );
+  assert(
+    estimateEventTokenUpperBound(withTwoImages) >=
+      estimateTokensLocal(withTwoImages),
+    "Upper bound must remain >= local token estimate for multimodal events",
+  );
+  assertEquals(
+    estimateTokensLocal(nonRenderedToolResult) -
+        estimateTokensLocal(plainToolResult) < estimatedMediaAttachmentTokens,
+    true,
+    "Non-rendered tool_result attachments must not add multimodal image token overhead",
   );
 });

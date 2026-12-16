@@ -322,6 +322,14 @@ const streamIdleTimeoutMs: Injection<() => number> = context(
 
 export const injectGeminiStreamIdleTimeoutMs = streamIdleTimeoutMs.inject;
 
+export const defaultGeminiStreamOpenPerFileMs = 8_000;
+
+const streamOpenPerFileMs: Injection<() => number> = context(
+  () => defaultGeminiStreamOpenPerFileMs,
+);
+
+export const injectGeminiStreamOpenPerFileMs = streamOpenPerFileMs.inject;
+
 export const defaultGeminiModelTimeoutCooldownMs = 2 * 60 * 1000;
 
 const modelTimeoutCooldownMs: Injection<() => number> = context(
@@ -672,6 +680,7 @@ const flushBufferedPartCallbacks = (
 const consumeStreamChunks = async (
   iterator: AsyncIterator<GenerateContentResponse>,
   idleMs: number,
+  firstChunkMs: number,
   signal: AbortSignal,
   idleController: AbortController,
   disableStreaming: boolean | undefined,
@@ -679,11 +688,12 @@ const consumeStreamChunks = async (
   handleStreamThinkingChunk: (chunk: string) => Promise<void> | void,
   state: StreamFoldState,
 ): Promise<StreamFoldState> => {
+  const chunkWaitMs = state.chunkCount === 0 ? firstChunkMs : idleMs;
   const next = await awaitWithIdleWatchdog(
     iterator.next(),
-    idleMs,
+    chunkWaitMs,
     signal,
-    () => makeIdleTimeoutError(idleController, idleMs, "stream-chunk"),
+    () => makeIdleTimeoutError(idleController, chunkWaitMs, "stream-chunk"),
   );
   if (next.done) return state;
   const chunk = next.value;
@@ -703,6 +713,7 @@ const consumeStreamChunks = async (
   return consumeStreamChunks(
     iterator,
     idleMs,
+    firstChunkMs,
     signal,
     idleController,
     disableStreaming,
@@ -719,6 +730,41 @@ const consumeStreamChunks = async (
   );
 };
 
+const countRequestFileDataParts = (req: GenerateContentParameters): number => {
+  if (!Array.isArray(req.contents)) return 0;
+  return req.contents.reduce((total, content) => {
+    if (
+      !content || typeof content !== "object" || !("parts" in content) ||
+      !Array.isArray(content.parts)
+    ) {
+      return total;
+    }
+    return total +
+      content.parts.filter(
+        (part) =>
+          Boolean(
+            part && typeof part === "object" && "fileData" in part &&
+              part.fileData,
+          ),
+      ).length;
+  }, 0);
+};
+
+const resolveFirstChunkTimeoutMs = (
+  idleMs: number,
+  modelTimeoutMs: number,
+  perFileMs: number,
+  req: GenerateContentParameters,
+): number => {
+  if (!Number.isFinite(idleMs) || idleMs <= 0) return idleMs;
+  const fileCount = countRequestFileDataParts(req);
+  if (fileCount === 0) return idleMs;
+  const expanded = idleMs + fileCount * perFileMs;
+  return Number.isFinite(modelTimeoutMs) && modelTimeoutMs > 0
+    ? Math.min(expanded, modelTimeoutMs)
+    : expanded;
+};
+
 const geminiSdkExchange = async (
   signal: AbortSignal,
   { req: rawReq, disableStreaming }: {
@@ -727,6 +773,12 @@ const geminiSdkExchange = async (
   },
 ): Promise<GeminiSdkExchangeResult> => {
   const idleMs = streamIdleTimeoutMs.access();
+  const firstChunkMs = resolveFirstChunkTimeoutMs(
+    idleMs,
+    modelCallTimeoutMs.access(),
+    streamOpenPerFileMs.access(),
+    rawReq,
+  );
   const idleController = new AbortController();
   const effectiveSignal = AbortSignal.any([signal, idleController.signal]);
   const req = withAbortSignal(effectiveSignal, rawReq);
@@ -737,9 +789,9 @@ const geminiSdkExchange = async (
   logGemini("[gemini-step] stream-await-start");
   const responseStream = await awaitWithIdleWatchdog(
     geminiSdkStreamInjection.access(req),
-    idleMs,
+    firstChunkMs,
     signal,
-    () => makeIdleTimeoutError(idleController, idleMs, "stream-open"),
+    () => makeIdleTimeoutError(idleController, firstChunkMs, "stream-open"),
   );
   logGemini("[gemini-step] stream-await-ok");
 
@@ -747,6 +799,7 @@ const geminiSdkExchange = async (
   const finalState = await consumeStreamChunks(
     iterator,
     idleMs,
+    firstChunkMs,
     signal,
     idleController,
     disableStreaming,

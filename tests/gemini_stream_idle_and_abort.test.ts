@@ -14,6 +14,7 @@ import {
   injectGeminiModelCallTimeoutMs,
   injectGeminiSdkStream,
   injectGeminiStreamIdleTimeoutMs,
+  injectGeminiStreamOpenPerFileMs,
   injectGeminiToken,
   injectOutputEvent,
   injectRunAbortSignal,
@@ -370,4 +371,125 @@ Deno.test("injectRunAbortSignal immediately aborts in-flight callModel and hung 
     }),
   )(() => runMinimalGeminiAgent(nextHistory, true))();
   assertEquals(nextModels, [geminiFlashVersion]);
+});
+
+const gcsImageHistory = (count: number): HistoryEvent[] =>
+  Array.from({ length: count }, (_, idx) =>
+    participantUtteranceTurn({
+      name: "user",
+      text: `Document ${idx + 1}`,
+      attachments: [{
+        kind: "file",
+        mimeType: "image/jpeg",
+        fileUri: `https://storage.googleapis.com/example-bucket/doc-${
+          idx + 1
+        }.jpg`,
+      }],
+    }));
+
+Deno.test("multimodal stream-open exceeding base idle timeout succeeds on primary using per-file budget without cooldown", async () => {
+  clearGeminiModelTimeoutCooldowns();
+  const attemptedModels: string[] = [];
+  const history = gcsImageHistory(3);
+
+  await pipe(
+    injectGeminiModelCallTimeoutMs(() => 1000),
+    injectGeminiStreamIdleTimeoutMs(() => 50),
+    injectGeminiStreamOpenPerFileMs(() => 40),
+    injectGeminiSdkStream(async (req: GenerateContentParameters) => {
+      attemptedModels.push(req.model ?? "");
+      await abortableWait(90, req.config?.abortSignal);
+      return singleTurnIterable(
+        makeChunk([{ text: "Processed all 3 images." }], "STOP"),
+      );
+    }),
+  )(() => runMinimalGeminiAgent(history, true))();
+
+  assertEquals(attemptedModels, [geminiFlashVersion]);
+  assert(
+    history.some(
+      (e) =>
+        e.type === "own_utterance" &&
+        e.text.includes("Processed all 3 images."),
+    ),
+  );
+});
+
+Deno.test("multimodal stream that stalls mid-stream after chunk #1 still fails over at base idle timeout", async () => {
+  clearGeminiModelTimeoutCooldowns();
+  const attemptedModels: string[] = [];
+  const history = gcsImageHistory(3);
+
+  const startedAt = Date.now();
+  await pipe(
+    injectGeminiModelCallTimeoutMs(() => 1000),
+    injectGeminiStreamIdleTimeoutMs(() => 50),
+    injectGeminiStreamOpenPerFileMs(() => 80),
+    injectGeminiSdkStream((req: GenerateContentParameters) => {
+      const model = req.model ?? "";
+      attemptedModels.push(model);
+      const signal = req.config?.abortSignal;
+      if (model === geminiFlashVersion) {
+        const stalledAfterFirstChunk: AsyncIterable<GenerateContentResponse> = {
+          async *[Symbol.asyncIterator]() {
+            await abortableWait(10, signal);
+            yield makeChunk([{ thought: true, text: "Inspecting images..." }]);
+            await hangUntilAbort(signal);
+          },
+        };
+        return Promise.resolve(stalledAfterFirstChunk);
+      }
+      return Promise.resolve(
+        singleTurnIterable(
+          makeChunk(
+            [{ text: "Fallback succeeded after chunk stall." }],
+            "STOP",
+          ),
+        ),
+      );
+    }),
+  )(() => runMinimalGeminiAgent(history, true))();
+
+  const elapsedMs = Date.now() - startedAt;
+  assert(
+    elapsedMs < 220,
+    `Expected mid-stream stall on multimodal call to fail over at base idle timeout (<220ms), took ${elapsedMs}ms`,
+  );
+  assertEquals(attemptedModels, [geminiFlashVersion, geminiFallbackVersion]);
+});
+
+Deno.test("multimodal first-chunk stream-open budget is capped at modelCallTimeoutMs", async () => {
+  clearGeminiModelTimeoutCooldowns();
+  const attemptedModels: string[] = [];
+  const history = gcsImageHistory(3);
+
+  const startedAt = Date.now();
+  await pipe(
+    injectGeminiModelCallTimeoutMs(() => 90),
+    injectGeminiStreamIdleTimeoutMs(() => 40),
+    injectGeminiStreamOpenPerFileMs(() => 100),
+    injectGeminiSdkStream((req: GenerateContentParameters) => {
+      const model = req.model ?? "";
+      attemptedModels.push(model);
+      const signal = req.config?.abortSignal;
+      if (model === geminiFlashVersion) {
+        return hangUntilAbort(signal);
+      }
+      return Promise.resolve(
+        singleTurnIterable(
+          makeChunk(
+            [{ text: "Fallback after capped stream-open timeout." }],
+            "STOP",
+          ),
+        ),
+      );
+    }),
+  )(() => runMinimalGeminiAgent(history, true))();
+
+  const elapsedMs = Date.now() - startedAt;
+  assert(
+    elapsedMs < 240,
+    `Expected capped stream-open timeout (~90ms, not uncapped 340ms), took ${elapsedMs}ms`,
+  );
+  assertEquals(attemptedModels, [geminiFlashVersion, geminiFallbackVersion]);
 });

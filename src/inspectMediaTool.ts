@@ -8,6 +8,7 @@ import {
   inspectMediaCallIds,
   isRenderedToolAttachment,
   type MediaAttachment,
+  pruneOldParticipantMedia,
   pruneOldToolResultMedia,
   sanitizeWindowBoundary,
   type Tool,
@@ -73,7 +74,9 @@ export const isMediaUrlAlreadyVisibleInHistory = async (
     options?.settledTokenThreshold,
     options?.onlyUseCachedSummaries,
   );
-  const activeEvents = pruneOldToolResultMedia(visibleBeforePruning);
+  const activeEvents = pruneOldParticipantMedia(
+    pruneOldToolResultMedia(visibleBeforePruning),
+  );
   const inspectIds = inspectMediaCallIds(activeEvents);
   return activeEvents.some((e) => {
     if (e.type === "participant_utterance") {
