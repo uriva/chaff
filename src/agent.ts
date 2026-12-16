@@ -37,6 +37,7 @@ import {
   inspectMediaUrlToolName,
   isEmojiFlood,
   isRepetitionFlood,
+  isRunAbortedError,
   setThinkingLevelToolName,
   stripAnsi,
 } from "./utils.ts";
@@ -955,6 +956,45 @@ const abortInjection: Injection<() => Promise<boolean>> = context(
 );
 export const injectShouldAbort = abortInjection.inject;
 const shouldAbort = abortInjection.access;
+
+const runAbortSignalInjection: Injection<() => AbortSignal | undefined> =
+  context((): AbortSignal | undefined => undefined);
+export const injectRunAbortSignal = runAbortSignalInjection.inject;
+export const accessRunAbortSignal = runAbortSignalInjection.access;
+
+type AbortRaceOutcome<T> =
+  | { aborted: true }
+  | { aborted: false; value: T };
+
+const raceWithAbortSignal = <T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+): Promise<AbortRaceOutcome<T>> => {
+  if (!signal) {
+    return promise.then((value) => ({ aborted: false, value }));
+  }
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return Promise.resolve({ aborted: true });
+  }
+  return new Promise<AbortRaceOutcome<T>>((resolve, reject) => {
+    const onAbort = () => {
+      promise.catch(() => {});
+      resolve({ aborted: true });
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve({ aborted: false, value });
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+};
 
 const historyInjection: Injection<() => Promise<HistoryEvent[]>> = context(
   (): Promise<HistoryEvent[]> => {
@@ -5010,7 +5050,7 @@ export const runAbstractAgent = (
     };
 
     while (true) {
-      if (await shouldAbort()) return;
+      if (accessRunAbortSignal()?.aborted || await shouldAbort()) return;
       c++;
       if (c > 200) {
         throw new Error("Agent turn limit safety threshold (200) exceeded.");
@@ -5081,8 +5121,15 @@ export const runAbstractAgent = (
             midRunCompactionState,
           )
         );
-      const rawModelResponse = await modelResponsePromise;
-      if (await shouldAbort()) return;
+      const racedModelResponse = await raceWithAbortSignal(
+        modelResponsePromise,
+        accessRunAbortSignal(),
+      ).catch((err): AbortRaceOutcome<HistoryEvent[]> => {
+        if (isRunAbortedError(err)) return { aborted: true };
+        throw err;
+      });
+      if (racedModelResponse.aborted || await shouldAbort()) return;
+      const rawModelResponse = racedModelResponse.value;
 
       // Ordered post-response gates: each blocked response retries the model
       // call with a correctional thought (or aborts on persistent flooding).

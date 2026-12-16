@@ -66,6 +66,18 @@ export const isSyntheticTimeoutError = (error: unknown) =>
   error instanceof Error && syntheticTimeoutMarker in error &&
   (error as { syntheticTimeout: unknown }).syntheticTimeout === true;
 
+export const runAbortedMarker = "runAborted";
+
+const hasRunAbortedFlag = (e: object): e is { runAborted: unknown } =>
+  runAbortedMarker in e;
+
+export const isRunAbortedError = (error: unknown): boolean =>
+  error instanceof Error && hasRunAbortedFlag(error) &&
+  error.runAborted === true;
+
+export const createRunAbortedError = (): Error =>
+  Object.assign(new Error("Agent run aborted"), { [runAbortedMarker]: true });
+
 export const isTransientFetchError = (error: unknown) => {
   const norm = normalizeError(error);
   return (
@@ -145,6 +157,7 @@ export const isRetryableError = (error: unknown) => {
   const norm = normalizeError(error);
   return (
     !isSyntheticTimeoutError(norm) &&
+    !isRunAbortedError(norm) &&
     (isServerError(norm) ||
       isRateLimitError(norm) ||
       isTransientFetchError(norm) ||

@@ -3,6 +3,7 @@ import {
   type FunctionCall,
   FunctionCallingConfigMode,
   type GenerateContentParameters,
+  type GenerateContentResponse,
   type GenerateContentResponseUsageMetadata,
   GoogleGenAI,
   HarmBlockThreshold,
@@ -21,12 +22,14 @@ import {
   map,
   nonempty,
   pipe,
+  sequentialMap,
   sum,
 } from "gamla";
 import { collapseDuplicatedText } from "./utils.ts";
 import type { ZodType } from "zod/v4";
 import {
   accessMetadataStore,
+  accessRunAbortSignal,
   activeThinkingLevel,
   type AgentSpec,
   createSkillTools,
@@ -84,9 +87,11 @@ import {
   stripJsonThought,
 } from "./jsonThought.ts";
 import {
+  createRunAbortedError,
   is403PermissionError,
   isInvalidArgumentError,
   isRetryableError,
+  isRunAbortedError,
   isSyntheticTimeoutError,
   normalizeError,
   stripAnsi,
@@ -309,6 +314,14 @@ const modelCallTimeoutMs: Injection<() => number> = context(() => 60_000);
 
 export const injectGeminiModelCallTimeoutMs = modelCallTimeoutMs.inject;
 
+export const defaultGeminiStreamIdleTimeoutMs = 30_000;
+
+const streamIdleTimeoutMs: Injection<() => number> = context(
+  () => defaultGeminiStreamIdleTimeoutMs,
+);
+
+export const injectGeminiStreamIdleTimeoutMs = streamIdleTimeoutMs.inject;
+
 export const defaultGeminiModelTimeoutCooldownMs = 2 * 60 * 1000;
 
 const modelTimeoutCooldownMs: Injection<() => number> = context(
@@ -339,29 +352,59 @@ const withTimeout = <Args extends unknown[], Result>(
 ) =>
 (...args: Args): Promise<Result> =>
   new Promise((resolve, reject) => {
+    const externalSignal = accessRunAbortSignal();
+    if (externalSignal?.aborted) {
+      reject(createRunAbortedError());
+      return;
+    }
     const startedAt = Date.now();
     const controller = new AbortController();
     const timeoutMs = modelCallTimeoutMs.access();
+    const cleanupFns: (() => void)[] = [];
+    const cleanup = () => cleanupFns.forEach((cleanupFn) => cleanupFn());
     const timer = setTimeout(() => {
+      cleanup();
       console.warn(
         `[gemini-step] model-call-timeout after ${timeoutMs}ms`,
       );
-      controller.abort();
       const err = new Error("Model call timed out");
       Object.assign(err, { status: 503, [syntheticTimeoutMarker]: true });
+      controller.abort(err);
       reject(err);
     }, timeoutMs);
+    cleanupFns.push(() => clearTimeout(timer));
+    if (externalSignal) {
+      const onExternalAbort = () => {
+        cleanup();
+        const abortErr = createRunAbortedError();
+        logGemini(
+          `[gemini-step] rawCallGemini-aborted elapsedMs=${
+            Date.now() - startedAt
+          }`,
+        );
+        controller.abort(abortErr);
+        reject(abortErr);
+      };
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+      cleanupFns.push(() =>
+        externalSignal.removeEventListener("abort", onExternalAbort)
+      );
+    }
     logGemini("[gemini-step] rawCallGemini-start");
     fn(controller.signal, ...args).then(
       (result) => {
-        clearTimeout(timer);
+        cleanup();
         console.log(
           `[gemini-step] rawCallGemini-ok elapsedMs=${Date.now() - startedAt}`,
         );
         resolve(result);
       },
       (error) => {
-        clearTimeout(timer);
+        cleanup();
+        if (isRunAbortedError(error)) {
+          reject(error);
+          return;
+        }
         const { status, name, message } = errorDetails(error);
         const logFn = isRecoverableError(normalizeError(error))
           ? logGemini
@@ -470,6 +513,212 @@ type GeminiSdkExchangeResult = {
   promptBlockReason?: string;
 };
 
+type GeminiSdkStreamFn = (
+  req: GenerateContentParameters,
+) => Promise<AsyncIterable<GenerateContentResponse>>;
+
+const defaultGeminiSdkStream: GeminiSdkStreamFn = (req) =>
+  new GoogleGenAI({ apiKey: accessGeminiToken() }).models.generateContentStream(
+    req,
+  );
+
+const geminiSdkStreamInjection: Injection<GeminiSdkStreamFn> = context(
+  defaultGeminiSdkStream,
+);
+
+export const injectGeminiSdkStream = (
+  streamFn: GeminiSdkStreamFn,
+): Injector =>
+  pipe(
+    geminiSdkStreamInjection.inject(streamFn),
+    injectIsMockModel(() => true),
+  );
+
+const awaitWithIdleWatchdog = <T>(
+  promise: Promise<T>,
+  idleMs: number,
+  signal: AbortSignal,
+  onIdleTimeout: () => Error,
+): Promise<T> => {
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return Promise.reject(
+      isRunAbortedError(signal.reason) ? signal.reason : new Error("aborted"),
+    );
+  }
+  const hasIdleLimit = Number.isFinite(idleMs) && idleMs > 0;
+  return new Promise<T>((resolve, reject) => {
+    const cleanupFns: (() => void)[] = [];
+    const cleanup = () => cleanupFns.forEach((cleanupFn) => cleanupFn());
+    const onSignalAbort = () => {
+      cleanup();
+      promise.catch(() => {});
+      reject(
+        isRunAbortedError(signal.reason) ? signal.reason : new Error("aborted"),
+      );
+    };
+    if (hasIdleLimit) {
+      const timer = setTimeout(() => {
+        cleanup();
+        promise.catch(() => {});
+        reject(onIdleTimeout());
+      }, idleMs);
+      cleanupFns.push(() => clearTimeout(timer));
+    }
+    signal.addEventListener("abort", onSignalAbort, { once: true });
+    cleanupFns.push(() => signal.removeEventListener("abort", onSignalAbort));
+    promise.then(
+      (value) => {
+        cleanup();
+        resolve(value);
+      },
+      (err) => {
+        cleanup();
+        reject(err);
+      },
+    );
+  });
+};
+
+const makeIdleTimeoutError = (
+  idleController: AbortController,
+  idleMs: number,
+  phase: "stream-open" | "stream-chunk",
+): Error => {
+  console.warn(
+    `[gemini-step] stream-idle-timeout phase=${phase} after ${idleMs}ms`,
+  );
+  const err = new Error(`Gemini ${phase} timed out after ${idleMs}ms`);
+  Object.assign(err, { status: 503, [syntheticTimeoutMarker]: true });
+  idleController.abort(err);
+  return err;
+};
+
+type StreamFoldState = {
+  readonly chunkCount: number;
+  readonly usageMetadata: TokenUsage | undefined;
+  readonly finishReason: string | undefined;
+  readonly promptBlockReason: string | undefined;
+  readonly accumulatedParts: Part[];
+};
+
+const accumulateStreamPart = (accumulatedParts: Part[], part: Part): void => {
+  if (typeof part.text === "string") {
+    const lastPart = accumulatedParts[accumulatedParts.length - 1];
+    if (
+      lastPart &&
+      typeof lastPart.text === "string" &&
+      lastPart.thought === part.thought &&
+      lastPart.thoughtSignature === part.thoughtSignature
+    ) {
+      lastPart.text += part.text;
+      return;
+    }
+    accumulatedParts.push({ ...part });
+    return;
+  }
+  if (part.functionCall) {
+    const lastPart = accumulatedParts[accumulatedParts.length - 1];
+    const isSameCall = Boolean(
+      lastPart?.functionCall &&
+        (part.functionCall.id && lastPart.functionCall.id
+          ? part.functionCall.id === lastPart.functionCall.id
+          : lastPart.functionCall.name === part.functionCall.name),
+    );
+    if (isSameCall && lastPart) {
+      lastPart.functionCall = part.functionCall;
+      if (part.thoughtSignature) {
+        lastPart.thoughtSignature = part.thoughtSignature;
+      }
+      return;
+    }
+    accumulatedParts.push({ ...part });
+    return;
+  }
+  accumulatedParts.push(part);
+};
+
+const dispatchLivePartCallbacks = async (
+  part: Part,
+  handleStreamChunk: (chunk: string) => Promise<void> | void,
+  handleStreamThinkingChunk: (chunk: string) => Promise<void> | void,
+): Promise<void> => {
+  if (
+    typeof part.text === "string" && !part.thought && !part.thoughtSignature
+  ) {
+    await handleStreamChunk(part.text);
+  }
+  if (typeof part.text === "string" && part.thought) {
+    await handleStreamThinkingChunk(part.text);
+  }
+};
+
+const flushBufferedPartCallbacks = (
+  parts: Part[],
+  handleStreamChunk: (chunk: string) => Promise<void> | void,
+  handleStreamThinkingChunk: (chunk: string) => Promise<void> | void,
+) =>
+  sequentialMap(async (part: Part) => {
+    if (
+      typeof part.text === "string" && part.text.length > 0 && !part.thought
+    ) {
+      await handleStreamChunk(part.text);
+    }
+    if (typeof part.text === "string" && part.text.length > 0 && part.thought) {
+      await handleStreamThinkingChunk(part.text);
+    }
+  })(parts);
+
+const consumeStreamChunks = async (
+  iterator: AsyncIterator<GenerateContentResponse>,
+  idleMs: number,
+  signal: AbortSignal,
+  idleController: AbortController,
+  disableStreaming: boolean | undefined,
+  handleStreamChunk: (chunk: string) => Promise<void> | void,
+  handleStreamThinkingChunk: (chunk: string) => Promise<void> | void,
+  state: StreamFoldState,
+): Promise<StreamFoldState> => {
+  const next = await awaitWithIdleWatchdog(
+    iterator.next(),
+    idleMs,
+    signal,
+    () => makeIdleTimeoutError(idleController, idleMs, "stream-chunk"),
+  );
+  if (next.done) return state;
+  const chunk = next.value;
+  const chunkCount = state.chunkCount + 1;
+  if (chunkCount === 1) logGemini("[gemini-step] stream-first-chunk");
+  const parts = chunk.candidates?.[0]?.content?.parts ?? [];
+  await sequentialMap(async (part: Part) => {
+    if (!disableStreaming) {
+      await dispatchLivePartCallbacks(
+        part,
+        handleStreamChunk,
+        handleStreamThinkingChunk,
+      );
+    }
+    accumulateStreamPart(state.accumulatedParts, part);
+  })(parts);
+  return consumeStreamChunks(
+    iterator,
+    idleMs,
+    signal,
+    idleController,
+    disableStreaming,
+    handleStreamChunk,
+    handleStreamThinkingChunk,
+    {
+      chunkCount,
+      usageMetadata: chunk.usageMetadata ?? state.usageMetadata,
+      finishReason: chunk.candidates?.[0]?.finishReason ?? state.finishReason,
+      promptBlockReason: chunk.promptFeedback?.blockReason ??
+        state.promptBlockReason,
+      accumulatedParts: state.accumulatedParts,
+    },
+  );
+};
+
 const geminiSdkExchange = async (
   signal: AbortSignal,
   { req: rawReq, disableStreaming }: {
@@ -477,123 +726,70 @@ const geminiSdkExchange = async (
     disableStreaming?: boolean;
   },
 ): Promise<GeminiSdkExchangeResult> => {
-  const req = withAbortSignal(signal, rawReq);
+  const idleMs = streamIdleTimeoutMs.access();
+  const idleController = new AbortController();
+  const effectiveSignal = AbortSignal.any([signal, idleController.signal]);
+  const req = withAbortSignal(effectiveSignal, rawReq);
   requestDiag(req, disableStreaming);
   const handleStreamChunk = getStreamChunk();
   const handleStreamThinkingChunk = getStreamThinkingChunk();
-  const sdk = new GoogleGenAI({ apiKey: accessGeminiToken() });
 
-  let finalUsageMetadata: TokenUsage | undefined;
-  let finalFinishReason: string | undefined;
-  let promptBlockReason: string | undefined;
-  const accumulatedParts: Part[] = [];
+  logGemini("[gemini-step] stream-await-start");
+  const responseStream = await awaitWithIdleWatchdog(
+    geminiSdkStreamInjection.access(req),
+    idleMs,
+    signal,
+    () => makeIdleTimeoutError(idleController, idleMs, "stream-open"),
+  );
+  logGemini("[gemini-step] stream-await-ok");
+
+  const iterator = responseStream[Symbol.asyncIterator]();
+  const finalState = await consumeStreamChunks(
+    iterator,
+    idleMs,
+    signal,
+    idleController,
+    disableStreaming,
+    handleStreamChunk,
+    handleStreamThinkingChunk,
+    {
+      chunkCount: 0,
+      usageMetadata: undefined,
+      finishReason: undefined,
+      promptBlockReason: undefined,
+      accumulatedParts: [],
+    },
+  ).catch(async (err) => {
+    await iterator.return?.().catch(() => {});
+    throw err;
+  });
 
   if (disableStreaming) {
-    const response = await sdk.models.generateContent(req);
-    finalUsageMetadata = response.usageMetadata;
-    finalFinishReason = response.candidates?.[0]?.finishReason;
-    promptBlockReason = response.promptFeedback?.blockReason;
-    const parts = response.candidates?.[0]?.content?.parts ?? [];
-    usageDiag("buffered", finalUsageMetadata, finalFinishReason, parts);
-    logFunctionCallsMissingThoughtSignature(
-      req.model,
-      finalFinishReason,
-      parts,
-    );
-    for (const part of parts) {
-      if (
-        typeof part.text === "string" && !part.thought
-      ) {
-        await handleStreamChunk(part.text);
-      }
-      if (typeof part.text === "string" && part.thought) {
-        await handleStreamThinkingChunk(part.text);
-      }
-      accumulatedParts.push(part);
-    }
-  } else {
-    logGemini("[gemini-step] stream-await-start");
-    const responseStream = await sdk.models.generateContentStream(
-      req,
-    );
-    logGemini("[gemini-step] stream-await-ok");
-
-    let chunkCount = 0;
-    for await (const chunk of responseStream) {
-      chunkCount++;
-      if (chunkCount === 1) logGemini("[gemini-step] stream-first-chunk");
-      if (chunk.usageMetadata) {
-        finalUsageMetadata = chunk.usageMetadata;
-      }
-      if (chunk.promptFeedback?.blockReason) {
-        promptBlockReason = chunk.promptFeedback.blockReason;
-      }
-      const chunkFinishReason = chunk.candidates?.[0]?.finishReason;
-      if (chunkFinishReason) finalFinishReason = chunkFinishReason;
-      const parts = chunk.candidates?.[0]?.content?.parts ?? [];
-      for (const part of parts) {
-        if (
-          typeof part.text === "string" && !part.thought &&
-          !part.thoughtSignature
-        ) {
-          await handleStreamChunk(part.text);
-        }
-        if (typeof part.text === "string" && part.thought) {
-          await handleStreamThinkingChunk(part.text);
-        }
-
-        if (typeof part.text === "string") {
-          const lastPart = accumulatedParts[accumulatedParts.length - 1];
-          if (
-            lastPart &&
-            typeof lastPart.text === "string" &&
-            lastPart.thought === part.thought &&
-            lastPart.thoughtSignature === part.thoughtSignature
-          ) {
-            lastPart.text += part.text;
-          } else {
-            accumulatedParts.push({ ...part });
-          }
-        } else if (part.functionCall) {
-          const lastPart = accumulatedParts[accumulatedParts.length - 1];
-          const isSameCall = Boolean(
-            lastPart?.functionCall &&
-              (part.functionCall.id && lastPart.functionCall.id
-                ? part.functionCall.id === lastPart.functionCall.id
-                : lastPart.functionCall.name === part.functionCall.name),
-          );
-          if (isSameCall && lastPart) {
-            lastPart.functionCall = part.functionCall;
-            if (part.thoughtSignature) {
-              lastPart.thoughtSignature = part.thoughtSignature;
-            }
-          } else {
-            accumulatedParts.push({ ...part });
-          }
-        } else {
-          accumulatedParts.push(part);
-        }
-      }
-    }
-    logGemini(`[gemini-step] stream-done chunks=${chunkCount}`);
-    usageDiag(
-      "stream",
-      finalUsageMetadata,
-      finalFinishReason,
-      accumulatedParts,
-    );
-    logFunctionCallsMissingThoughtSignature(
-      req.model,
-      finalFinishReason,
-      accumulatedParts,
+    await flushBufferedPartCallbacks(
+      finalState.accumulatedParts,
+      handleStreamChunk,
+      handleStreamThinkingChunk,
     );
   }
 
+  logGemini(`[gemini-step] stream-done chunks=${finalState.chunkCount}`);
+  usageDiag(
+    disableStreaming ? "buffered" : "stream",
+    finalState.usageMetadata,
+    finalState.finishReason,
+    finalState.accumulatedParts,
+  );
+  logFunctionCallsMissingThoughtSignature(
+    req.model,
+    finalState.finishReason,
+    finalState.accumulatedParts,
+  );
+
   return {
-    parts: accumulatedParts,
-    finishReason: finalFinishReason,
-    usageMetadata: finalUsageMetadata,
-    promptBlockReason,
+    parts: finalState.accumulatedParts,
+    finishReason: finalState.finishReason,
+    usageMetadata: finalState.usageMetadata,
+    promptBlockReason: finalState.promptBlockReason,
   };
 };
 
@@ -711,6 +907,7 @@ const callGemini = (
   }
   return callGeminiWithRetry({ req, disableStreaming }).catch(
     (err: unknown) => {
+      if (isRunAbortedError(err)) throw err;
       // INVALID_ARGUMENT is nominally a client error, but Gemini intermittently
       // rejects valid requests with it during serving incidents — one attempt on
       // the alternate model recovers those runs; a genuinely malformed request

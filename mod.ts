@@ -215,6 +215,7 @@ export {
   accessCallModel,
   accessCallModelWrapper,
   accessHistory,
+  accessRunAbortSignal,
   activeThinkingLevel,
   type AgentInputs,
   type AgentSpec,
@@ -251,6 +252,7 @@ export {
   injectCallModelWrapper,
   injectMetadataStore,
   injectOutputEvent,
+  injectRunAbortSignal,
   injectScratchPad,
   injectShouldAbort,
   injectStreamChunk,
@@ -389,11 +391,14 @@ export { ThinkingLevel } from "@google/genai";
 export {
   clearGeminiModelTimeoutCooldowns,
   defaultGeminiModelTimeoutCooldownMs,
+  defaultGeminiStreamIdleTimeoutMs,
   getOversizedMediaText,
   injectGeminiErrorLogger,
   injectGeminiModelCallTimeoutMs,
   injectGeminiModelTimeoutCooldownMs,
   injectGeminiSdkExchange,
+  injectGeminiSdkStream,
+  injectGeminiStreamIdleTimeoutMs,
   injectPromptBlockedLogger,
   injectTokenUsage,
   safetyWarningText,
@@ -618,8 +623,10 @@ export {
   cleanActiveMemoryToolName,
   isContentBlockedError,
   isKimiBlockedError,
+  isRunAbortedError,
   type ModelOpts,
   type ModelTier,
+  runAbortedMarker,
 } from "./src/utils.ts";
 export { z } from "zod/v4";
 
