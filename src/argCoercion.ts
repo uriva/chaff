@@ -82,9 +82,14 @@ const setAtPath = (root: any, path: Path, value: unknown): any => {
 };
 
 const removeAtPath = (root: any, path: Path): any => {
-  if (path.length === 0 || !isPlainObject(root)) return root;
+  if (path.length === 0) return root;
   const [head, ...rest] = path;
-  if (!(head in root)) return root;
+  if (Array.isArray(root)) {
+    if (rest.length === 0) return root;
+    const index = Number(head);
+    return root.map((item, i) => i === index ? removeAtPath(item, rest) : item);
+  }
+  if (!isPlainObject(root) || !(head in root)) return root;
   if (rest.length === 0) {
     const next = { ...root };
     delete next[head];
@@ -142,6 +147,9 @@ export const numberParseCorrection = (path: string): string =>
 
 export const booleanParseCorrection = (path: string): string =>
   `parsed "${path}" from boolean string`;
+
+export const nullOptionalOmitCorrection = (path: string): string =>
+  `omitted null optional "${path}"`;
 
 export const parseJsonObjectString = (
   value: string,
@@ -348,6 +356,67 @@ const parseBooleanString = (value: string): boolean | undefined => {
 
 type PrimitiveCoercion = Wrap & { correction: string };
 
+const allowsNull = (node: any): boolean => {
+  if (!node || typeof node !== "object") return true;
+  if (node.type === "null") return true;
+  if (Array.isArray(node.type) && node.type.includes("null")) return true;
+  if (Array.isArray(node.anyOf) && node.anyOf.some(allowsNull)) return true;
+  if (Array.isArray(node.oneOf) && node.oneOf.some(allowsNull)) return true;
+  if (node.const === null) return true;
+  if (Array.isArray(node.enum) && node.enum.includes(null)) return true;
+  return node.type === undefined &&
+    node.properties === undefined &&
+    !Array.isArray(node.anyOf) &&
+    !Array.isArray(node.oneOf) &&
+    !Array.isArray(node.enum) &&
+    !("const" in node);
+};
+
+const schemaRequiredKeys = (node: any): Set<string> => {
+  if (!node || typeof node !== "object") return new Set();
+  if (Array.isArray(node.required)) return new Set(node.required);
+  if (node.properties === undefined && Array.isArray(node.anyOf)) {
+    return new Set(
+      node.anyOf.flatMap((b: any) => [...schemaRequiredKeys(b)]),
+    );
+  }
+  return new Set();
+};
+
+const findNullOptionalRemovals = (
+  schema: any,
+  args: any,
+  path: Path,
+): Path[] => {
+  if (isPlainObject(args)) {
+    const props = schemaProperties(schema);
+    if (!props) return [];
+    const requiredKeys = schemaRequiredKeys(schema);
+    return Object.entries(args).flatMap(([key, value]) => {
+      const child = props[key];
+      if (child === undefined) return [];
+      const here = [...path, key];
+      if (value === null) {
+        return !allowsNull(child) && !requiredKeys.has(key) ? [here] : [];
+      }
+      return findNullOptionalRemovals(child, value, here);
+    });
+  }
+  if (Array.isArray(args)) {
+    const arrayNode = arraySchemaNode(schema);
+    if (!arrayNode?.items) return [];
+    return args.flatMap((item, i) => {
+      const itemSchema = Array.isArray(arrayNode.items)
+        ? arrayNode.items[i]
+        : arrayNode.items;
+      return itemSchema === undefined
+        ? []
+        : findNullOptionalRemovals(itemSchema, item, [...path, String(i)]);
+    });
+  }
+  return [];
+};
+
 const findPrimitiveCoercions = (
   schema: any,
   args: any,
@@ -431,10 +500,15 @@ export const coerceArgs = (
     current = applyRewrite(current, rewrite);
     corrections.push(correctionFor(rewrite));
   }
-  const arrayParses = parseJsonArraySteps(schema, current, []);
+  const nullRemovals = findNullOptionalRemovals(schema, current, []);
+  const afterNullRemovals = nullRemovals.reduce(
+    (acc, path) => removeAtPath(acc, path),
+    current,
+  );
+  const arrayParses = parseJsonArraySteps(schema, afterNullRemovals, []);
   const afterArrayParse = arrayParses.reduce(
     (acc, { path, value }) => setAtPath(acc, path, value),
-    current,
+    afterNullRemovals,
   );
   const wraps = findWraps(schema, afterArrayParse, []);
   const afterWraps = wraps.reduce(
@@ -449,6 +523,7 @@ export const coerceArgs = (
     ),
     corrections: [
       ...corrections,
+      ...nullRemovals.map((path) => nullOptionalOmitCorrection(path.join("."))),
       ...arrayParses.map(({ path }) =>
         jsonArrayParseCorrection(path.join("."))
       ),

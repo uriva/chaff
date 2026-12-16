@@ -5,6 +5,7 @@ import {
   booleanParseCorrection,
   coerceArgs,
   jsonArrayParseCorrection,
+  nullOptionalOmitCorrection,
   numberParseCorrection,
   rootJsonObjectParseCorrection,
 } from "../src/argCoercion.ts";
@@ -417,5 +418,69 @@ Deno.test("coerceArgs coerces boolean strings when schema expects boolean and le
     booleanParseCorrection("verbose"),
     booleanParseCorrection("flags.0"),
     booleanParseCorrection("flags.1"),
+  ]);
+});
+
+Deno.test("coerceArgs omits null values on optional non-nullable fields while preserving nullable and required fields", () => {
+  const schema = schemaOf(
+    z.object({
+      query: z.string(),
+      animated: z.boolean().optional(),
+      season: z.number().optional(),
+      nested: z.object({
+        dubbed: z.string().optional(),
+        requiredFlag: z.boolean(),
+      }).optional(),
+      nullableOpt: z.string().nullable().optional(),
+      requiredBool: z.boolean(),
+    }),
+  );
+  const { args, corrections } = coerceArgs(schema, {
+    query: "hero entrance",
+    animated: null,
+    season: null,
+    nested: {
+      dubbed: null,
+      requiredFlag: true,
+    },
+    nullableOpt: null,
+    requiredBool: null,
+  });
+  assertEquals(args, {
+    query: "hero entrance",
+    nested: { requiredFlag: true },
+    nullableOpt: null,
+    requiredBool: null,
+  });
+  assertEquals(corrections, [
+    nullOptionalOmitCorrection("animated"),
+    nullOptionalOmitCorrection("season"),
+    nullOptionalOmitCorrection("nested.dubbed"),
+  ]);
+});
+
+Deno.test("coerceArgs omits null optional value after key style rewrite and inside arrays of objects", () => {
+  const schema = schemaOf(
+    z.object({
+      isAnimated: z.boolean().optional(),
+      items: z.array(
+        z.object({
+          name: z.string(),
+          note: z.string().optional(),
+        }),
+      ).optional(),
+    }),
+  );
+  const { args, corrections } = coerceArgs(schema, {
+    is_animated: null,
+    items: [{ name: "scene", note: null }],
+  });
+  assertEquals(args, {
+    items: [{ name: "scene" }],
+  });
+  assertEquals(corrections, [
+    'moved "is_animated" to "isAnimated"',
+    nullOptionalOmitCorrection("items.0.note"),
+    nullOptionalOmitCorrection("isAnimated"),
   ]);
 });
