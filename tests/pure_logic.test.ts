@@ -17,6 +17,7 @@ import {
   maxUtteranceChars,
   normalizeHistoryForModel,
   ownThoughtTurn,
+  ownThoughtTurnWithMetadata,
   ownUtteranceTurn,
   participantUtteranceTurn,
   resolveToolDescription,
@@ -46,6 +47,10 @@ import {
   stripAllInternalSentTimestamps,
   stripInternalSentTimestampSuffix,
 } from "../src/internalMessageMetadata.ts";
+import {
+  groupToolCallPairs,
+  hasInterveningConversationTurn,
+} from "../src/compaction.ts";
 import {
   buildReq,
   computeInvalidToolCallReplacements,
@@ -1823,6 +1828,73 @@ Deno.test("normalizeHistoryForModel: a real result for a late-resolving deferred
     normalized.at(-2)?.id,
     call.id,
     "deferred tool_call must be paired immediately before its late-resolving result at the tail",
+  );
+});
+
+Deno.test("normalizeHistoryForModel: deferred tool_result stays after an intervening plain own_thought platform notification", () => {
+  const call = toolUseTurn({ name: "run-query", args: { query: "status" } });
+  const progressNote = ownThoughtTurn(
+    "Background job is still running (50% complete).",
+  );
+  const realResult: HistoryEvent = {
+    type: "tool_result",
+    isOwn: true,
+    id: "real-result",
+    timestamp: Date.now(),
+    result: "Job finished: 12 items matched.",
+    toolCallId: call.id,
+  };
+  const history: HistoryEvent[] = [
+    participantUtteranceTurn({ name: "user", text: "run the query" }),
+    call,
+    progressNote,
+    realResult,
+  ];
+  const normalized = normalizeHistoryForModel(history);
+  assertEquals(
+    normalized.map((e) => e.id),
+    [history[0].id, progressNote.id, call.id, realResult.id],
+    "plain platform notification must stay before the resolved [tool_call, tool_result] pair",
+  );
+  assertEquals(
+    hasInterveningConversationTurn(history, 1, 3),
+    true,
+    "plain own_thought without modelMetadata must count as an intervening conversation turn",
+  );
+  assertEquals(
+    groupToolCallPairs(history).map((g) => g.map((e) => e.id)),
+    [[history[0].id], [progressNote.id], [call.id, realResult.id]],
+  );
+});
+
+Deno.test("normalizeHistoryForModel: model thinking own_thought with modelMetadata does not count as an intervening conversation turn", () => {
+  const call = toolUseTurn({ name: "lookup", args: { id: "1" } });
+  const modelThought = ownThoughtTurnWithMetadata("Checking parameters.", {
+    thoughtSignature: "sig-1",
+  });
+  const realResult: HistoryEvent = {
+    type: "tool_result",
+    isOwn: true,
+    id: "res-1",
+    timestamp: Date.now(),
+    result: "Found item 1.",
+    toolCallId: call.id,
+  };
+  const history: HistoryEvent[] = [
+    participantUtteranceTurn({ name: "user", text: "look up item 1" }),
+    call,
+    modelThought,
+    realResult,
+  ];
+  assertEquals(
+    hasInterveningConversationTurn(history, 1, 3),
+    false,
+    "own_thought with modelMetadata must not be treated as an intervening conversation turn",
+  );
+  const normalized = normalizeHistoryForModel(history);
+  assertEquals(
+    normalized.map((e) => e.id),
+    [history[0].id, call.id, realResult.id, modelThought.id],
   );
 });
 

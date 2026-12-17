@@ -5272,10 +5272,10 @@ export const runAbstractAgent = (
       const explicitNoResponse = isExplicitNoResponseOutput(modelResponse);
       const allowExplicitSilence = explicitNoResponse &&
         !historyHasPendingDeferredUserWaitingNudge(normalizedHistory);
-      const needsUserReply = !allowExplicitSilence &&
-        hasUnacknowledgedUserMessage(normalizedHistory);
+      const hasUnackedUser = hasUnacknowledgedUserMessage(normalizedHistory);
+      const needsUserReply = !allowExplicitSilence && hasUnackedUser;
       const needsToolFollowup = !needsUserReply &&
-        !explicitNoResponse &&
+        (!explicitNoResponse || hasUnackedUser) &&
         hasUnaddressedToolResult(history, normalizedHistory);
       if (
         emitWithDescriptions.some((e) => e.type === "do_nothing") &&

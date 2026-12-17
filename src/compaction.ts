@@ -51,7 +51,8 @@ const isConversationTurnEvent = (e: HistoryEvent): boolean =>
   e.type === "participant_edit_message" ||
   e.type === "own_utterance" ||
   e.type === "own_edit_message" ||
-  e.type === "external_event";
+  e.type === "external_event" ||
+  (e.type === "own_thought" && !e.modelMetadata);
 
 export const hasInterveningConversationTurn = (
   events: HistoryEvent[],

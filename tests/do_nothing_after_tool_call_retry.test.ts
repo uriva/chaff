@@ -9,7 +9,9 @@ import {
   noResponseTag,
   ownUtteranceTurn,
   participantUtteranceTurn,
+  unaddressedToolResultCorrectionText,
 } from "../src/agent.ts";
+import { setThinkingLevelToolName } from "../src/utils.ts";
 
 Deno.test(
   "runAgent - nudges model when do_nothing is emitted after tool calls without answering user message",
@@ -662,6 +664,237 @@ Deno.test(
     );
     assertEquals(
       history.filter((e) => e.type === "own_utterance").length,
+      1,
+    );
+  },
+);
+
+Deno.test(
+  "runAgent - nudges explicit [no response] after substantive tool_result when user message is still unacknowledged",
+  async () => {
+    const now = Date.now();
+    const history: HistoryEvent[] = [
+      {
+        ...participantUtteranceTurn({
+          name: "user",
+          text: "Please look up the quarterly report.",
+        }),
+        timestamp: now - 3_000,
+      },
+      {
+        type: "tool_call",
+        id: "call-report",
+        name: "test_tool",
+        parameters: {},
+        description: "Looking up report",
+        isOwn: true,
+        timestamp: now - 2_000,
+      },
+      {
+        type: "tool_result",
+        id: "res-report",
+        toolCallId: "call-report",
+        result: "Quarterly report: 42 rows found.",
+        isOwn: true,
+        timestamp: now - 1_000,
+      },
+    ];
+
+    const calls = { count: 0, sawToolCorrection: false };
+    const fakeCallModel = (
+      seenHistory: HistoryEvent[],
+    ): Promise<HistoryEvent[]> => {
+      calls.count++;
+      if (calls.count === 1) {
+        return Promise.resolve([ownUtteranceTurn(noResponseTag)]);
+      }
+      calls.sawToolCorrection = seenHistory.some(
+        (e) =>
+          e.type === "own_thought" &&
+          e.text === unaddressedToolResultCorrectionText,
+      );
+      return Promise.resolve([
+        ownUtteranceTurn("I found 42 rows in the quarterly report."),
+      ]);
+    };
+
+    await injectCallModel(fakeCallModel)(async () => {
+      await agentDeps(history)(runAgent)({
+        maxIterations: 10,
+        tools: [someTool],
+        prompt: "You help users look up reports.",
+        timezoneIANA: "UTC",
+      });
+    })();
+
+    assertEquals(
+      calls.count,
+      2,
+      "Expected [no response] after substantive tool_result with unacknowledged user to trigger retry",
+    );
+    assertEquals(calls.sawToolCorrection, true);
+    assertEquals(
+      history.filter((e) => e.type === "own_utterance").length,
+      1,
+    );
+  },
+);
+
+Deno.test(
+  "runAgent - nudges explicit [no response] after set_thinking_level following substantive tool_result when user is unacknowledged",
+  async () => {
+    const now = Date.now();
+    const history: HistoryEvent[] = [
+      {
+        ...participantUtteranceTurn({
+          name: "user",
+          text: "Check the latest latency metrics.",
+        }),
+        timestamp: now - 3_000,
+      },
+      {
+        type: "tool_call",
+        id: "call-metrics",
+        name: "test_tool",
+        parameters: {},
+        description: "Checking metrics",
+        isOwn: true,
+        timestamp: now - 2_000,
+      },
+      {
+        type: "tool_result",
+        id: "res-metrics",
+        toolCallId: "call-metrics",
+        result: "Latency p95: 12ms.",
+        isOwn: true,
+        timestamp: now - 1_000,
+      },
+    ];
+
+    const calls = { count: 0, sawToolCorrection: false };
+    const fakeCallModel = (
+      seenHistory: HistoryEvent[],
+    ): Promise<HistoryEvent[]> => {
+      calls.count++;
+      if (calls.count === 1) {
+        return Promise.resolve([
+          {
+            type: "tool_call",
+            id: "call-think",
+            name: setThinkingLevelToolName,
+            parameters: { level: "high" },
+            description: "Adjusting thinking level",
+            isOwn: true,
+            timestamp: Date.now(),
+          },
+        ]);
+      }
+      if (calls.count === 2) {
+        return Promise.resolve([ownUtteranceTurn(noResponseTag)]);
+      }
+      calls.sawToolCorrection = seenHistory.some(
+        (e) =>
+          e.type === "own_thought" &&
+          e.text === unaddressedToolResultCorrectionText,
+      );
+      return Promise.resolve([
+        ownUtteranceTurn("The latest p95 latency is 12ms."),
+      ]);
+    };
+
+    await injectCallModel(fakeCallModel)(async () => {
+      await agentDeps(history)(runAgent)({
+        maxIterations: 10,
+        tools: [someTool],
+        prompt: "You report system metrics.",
+        timezoneIANA: "UTC",
+      });
+    })();
+
+    assertEquals(
+      calls.count,
+      3,
+      "Expected [no response] after set_thinking_level + substantive tool_result to trigger retry",
+    );
+    assertEquals(calls.sawToolCorrection, true);
+    assertEquals(
+      history.filter((e) => e.type === "own_utterance").length,
+      1,
+    );
+  },
+);
+
+Deno.test(
+  "runAgent - respects explicit [no response] after substantive tool_result when user was already acknowledged by an acknowledgesUser tool",
+  async () => {
+    const now = Date.now();
+    const history: HistoryEvent[] = [
+      {
+        ...participantUtteranceTurn({
+          name: "user",
+          text: "Deliver the summary and record the audit log.",
+        }),
+        timestamp: now - 5_000,
+      },
+      {
+        type: "tool_call",
+        id: "call-deliver",
+        name: "deliver_tool",
+        parameters: {},
+        description: "Delivering summary",
+        isOwn: true,
+        timestamp: now - 4_000,
+      },
+      {
+        type: "tool_result",
+        id: "res-deliver",
+        toolCallId: "call-deliver",
+        result: "Summary delivered.",
+        acknowledgesUser: true,
+        isOwn: true,
+        timestamp: now - 3_000,
+      },
+      {
+        type: "tool_call",
+        id: "call-audit",
+        name: "test_tool",
+        parameters: {},
+        description: "Recording audit log",
+        isOwn: true,
+        timestamp: now - 2_000,
+      },
+      {
+        type: "tool_result",
+        id: "res-audit",
+        toolCallId: "call-audit",
+        result: "Audit log recorded.",
+        isOwn: true,
+        timestamp: now - 1_000,
+      },
+    ];
+
+    const calls = { count: 0 };
+    const fakeCallModel = (): Promise<HistoryEvent[]> => {
+      calls.count++;
+      return Promise.resolve([ownUtteranceTurn(noResponseTag)]);
+    };
+
+    await injectCallModel(fakeCallModel)(async () => {
+      await agentDeps(history)(runAgent)({
+        maxIterations: 10,
+        tools: [someTool],
+        prompt: "You deliver summaries and log audits.",
+        timezoneIANA: "UTC",
+      });
+    })();
+
+    assertEquals(
+      calls.count,
+      1,
+      "Expected [no response] to exit silently when user was already acknowledged by an acknowledgesUser tool",
+    );
+    assertEquals(
+      history.filter((e) => e.type === "do_nothing").length,
       1,
     );
   },
