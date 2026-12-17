@@ -1508,29 +1508,48 @@ Deno.test("runAgent with streaming OpenRouter routes phase='commentary' deltas t
   assertEquals(utterances[0].text, "Status is ok.");
 });
 
-Deno.test("runAgent with provider='openrouter' exits in 1 call on [no response] after tool_result (plain and with reasoning)", async () => {
+Deno.test("runAgent with provider='openrouter' exits in 1 call on [no response] after tool_result when user is acknowledged (plain and with reasoning)", async () => {
   const sendTool = tool({
     name: "send_notice",
     description: "Send a notice.",
     parameters: z.object({}),
     handler: () => Promise.resolve("Message delivered."),
   });
+  const auditTool = tool({
+    name: "log_audit",
+    description: "Record an audit entry.",
+    parameters: z.object({}),
+    handler: () => Promise.resolve("Audit logged."),
+  });
 
   const assertSingleCallExit = async (
     includeReasoning: boolean,
-    withPriorUtterance: boolean,
+    ackKind: "utterance" | "acknowledgesUser",
   ) => {
-    const history: HistoryEvent[] = [
-      participantUtteranceTurn({ name: "User", text: "Send the update." }),
-      toolUseTurn({ name: "send_notice", args: {}, id: "call_notice_1" }),
-      ...(withPriorUtterance
-        ? [ownUtteranceTurn("Formatted update delivered.")]
-        : []),
-      toolResultTurn({
-        toolCallId: "call_notice_1",
-        result: "Message delivered.",
-      }),
-    ];
+    const history: HistoryEvent[] = ackKind === "utterance"
+      ? [
+        participantUtteranceTurn({ name: "User", text: "Send the update." }),
+        toolUseTurn({ name: "send_notice", args: {}, id: "call_notice_1" }),
+        ownUtteranceTurn("Formatted update delivered."),
+        toolResultTurn({
+          toolCallId: "call_notice_1",
+          result: "Message delivered.",
+        }),
+      ]
+      : [
+        participantUtteranceTurn({ name: "User", text: "Send the update." }),
+        toolUseTurn({ name: "send_notice", args: {}, id: "call_notice_1" }),
+        toolResultTurn({
+          toolCallId: "call_notice_1",
+          result: "Message delivered.",
+          acknowledgesUser: true,
+        }),
+        toolUseTurn({ name: "log_audit", args: {}, id: "call_audit_1" }),
+        toolResultTurn({
+          toolCallId: "call_audit_1",
+          result: "Audit logged.",
+        }),
+      ];
     const capturedReqs: OpenRouterResponseRequest[] = [];
 
     await pipe(
@@ -1544,7 +1563,7 @@ Deno.test("runAgent with provider='openrouter' exits in 1 call on [no response] 
       injectOpenRouterResponse((req): Promise<OpenRouterResponseObject> => {
         capturedReqs.push(req);
         return Promise.resolve({
-          id: `gen-noresp-${includeReasoning}-${withPriorUtterance}`,
+          id: `gen-noresp-${includeReasoning}-${ackKind}`,
           model: "openai/gpt-6-luna",
           status: "completed",
           output: [
@@ -1570,7 +1589,7 @@ Deno.test("runAgent with provider='openrouter' exits in 1 call on [no response] 
       runAgent({
         provider: "openrouter",
         prompt: "After sending a notice, output [no response].",
-        tools: [sendTool],
+        tools: [sendTool, auditTool],
         maxIterations: 4,
         disableStreaming: true,
         timezoneIANA: "UTC",
@@ -1582,7 +1601,7 @@ Deno.test("runAgent with provider='openrouter' exits in 1 call on [no response] 
     assertEquals(
       capturedReqs.length,
       1,
-      `Expected 1 OpenRouter call (reasoning=${includeReasoning}, priorUtterance=${withPriorUtterance}), got ${capturedReqs.length}`,
+      `Expected 1 OpenRouter call (reasoning=${includeReasoning}, ackKind=${ackKind}), got ${capturedReqs.length}`,
     );
     assertEquals(
       history.filter((e) => e.type === "do_nothing").length,
@@ -1590,12 +1609,12 @@ Deno.test("runAgent with provider='openrouter' exits in 1 call on [no response] 
     );
     assertEquals(
       history.filter((e) => e.type === "own_utterance").length,
-      withPriorUtterance ? 1 : 0,
+      ackKind === "utterance" ? 1 : 0,
     );
   };
 
-  await assertSingleCallExit(false, false);
-  await assertSingleCallExit(true, false);
-  await assertSingleCallExit(false, true);
-  await assertSingleCallExit(true, true);
+  await assertSingleCallExit(false, "acknowledgesUser");
+  await assertSingleCallExit(true, "acknowledgesUser");
+  await assertSingleCallExit(false, "utterance");
+  await assertSingleCallExit(true, "utterance");
 });
