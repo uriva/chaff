@@ -45,10 +45,10 @@ const errorStatus = (error: unknown) =>
     ? (error as { status: number }).status
     : undefined;
 
-export const isServerError = (error: unknown) =>
+export const isServerError = (error: unknown): boolean =>
   (errorStatus(error) ?? 0) >= 500;
 
-export const isRateLimitError = (error: unknown) => {
+export const isRateLimitError = (error: unknown): boolean => {
   const norm = normalizeError(error);
   if (errorStatus(norm) === 429) return true;
   const msg = norm.message.toLowerCase();
@@ -78,7 +78,7 @@ export const isRunAbortedError = (error: unknown): boolean =>
 export const createRunAbortedError = (): Error =>
   Object.assign(new Error("Agent run aborted"), { [runAbortedMarker]: true });
 
-export const isTransientFetchError = (error: unknown) => {
+export const isTransientFetchError = (error: unknown): boolean => {
   const norm = normalizeError(error);
   return (
     norm instanceof TypeError &&

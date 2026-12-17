@@ -1,4 +1,4 @@
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertRejects } from "@std/assert";
 import { pipe } from "gamla";
 import {
   callDecisionModel,
@@ -1016,4 +1016,103 @@ Deno.test(
     assertEquals(ranked[1].id, "blank");
     assertEquals(ranked[1].score < 0.3, true);
   }),
+);
+
+Deno.test(
+  "callDecisionModel retries HTTP 429 rate-limit responses with backoff before succeeding",
+  async () => {
+    const attemptStatuses: number[] = [];
+    const server = Deno.serve({ port: 0 }, () => {
+      if (attemptStatuses.length < 2) {
+        attemptStatuses.push(429);
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: 429,
+              status: "RESOURCE_EXHAUSTED",
+              message: "Resource exhausted",
+            },
+          }),
+          { status: 429, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      attemptStatuses.push(200);
+      return new Response(
+        JSON.stringify({
+          answers: {
+            relevance: { type: "noul", noul: 0.12, confidence: 0.88 },
+          },
+        }),
+        { headers: { "Content-Type": "application/json" } },
+      );
+    });
+
+    const url = `http://localhost:${server.addr.port}`;
+    const nonce = `${Date.now()}-${Math.random()}`;
+    try {
+      await pipe(
+        injectCacher(testPassthroughCacher),
+        injectGeminiDecisionUrl(url),
+        injectDecisionToken("test-decision-key"),
+      )(async () => {
+        const answers = await callDecisionModel(
+          { text: `Unrelated status update ${nonce}` },
+          {
+            relevance: {
+              type: "noul",
+              instructions: "Is this post asking for support?",
+            },
+          },
+        );
+        assertEquals(answers, {
+          relevance: { type: "noul", noul: 0.12, confidence: 0.88 },
+        });
+        assertEquals(attemptStatuses, [429, 429, 200]);
+      })();
+    } finally {
+      await server.shutdown();
+    }
+  },
+);
+
+Deno.test(
+  "callDecisionModel does not retry non-retryable HTTP 400 errors",
+  async () => {
+    const attemptStatuses: number[] = [];
+    const server = Deno.serve({ port: 0 }, () => {
+      attemptStatuses.push(400);
+      return new Response(
+        JSON.stringify({ error: { message: "Bad request" } }),
+        { status: 400, headers: { "Content-Type": "application/json" } },
+      );
+    });
+
+    const url = `http://localhost:${server.addr.port}`;
+    const nonce = `${Date.now()}-${Math.random()}`;
+    try {
+      await pipe(
+        injectCacher(testPassthroughCacher),
+        injectGeminiDecisionUrl(url),
+        injectDecisionToken("test-decision-key"),
+      )(async () => {
+        await assertRejects(
+          () =>
+            callDecisionModel(
+              { text: `Bad request test ${nonce}` },
+              {
+                relevance: {
+                  type: "noul",
+                  instructions: "Is this post asking for support?",
+                },
+              },
+            ),
+          Error,
+          "400",
+        );
+        assertEquals(attemptStatuses, [400]);
+      })();
+    } finally {
+      await server.shutdown();
+    }
+  },
 );

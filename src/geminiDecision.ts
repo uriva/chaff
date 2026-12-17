@@ -1,5 +1,5 @@
 import { context, type Injection, type Injector } from "@uri/inject";
-import { conditionalRetry, empty } from "gamla";
+import { conditionalRetryExponential, empty } from "gamla";
 import { cache } from "./rmmbrClient.ts";
 import { ThinkingLevel } from "@google/genai";
 import { getEnv } from "./runtime.ts";
@@ -23,6 +23,7 @@ import { accessOptionalGeminiToken } from "./gemini.ts";
 import {
   decisionThinkingLevelCriteria,
   decisionThinkingLevelInstructions,
+  isRateLimitError,
   isServerError,
   isTransientFetchError,
   type ModelTier,
@@ -435,7 +436,10 @@ const parseWireAnswer = (
 };
 
 const isTransientDecisionError = (error: unknown): boolean =>
-  isServerError(error) || isTransientFetchError(error);
+  isServerError(error) ||
+  isRateLimitError(error) ||
+  isTransientFetchError(error) ||
+  error instanceof SyntaxError;
 
 const postGeminiDecisionsOnce = (timeoutMs: number) =>
 async (
@@ -466,9 +470,10 @@ async (
 };
 
 const postGeminiDecisions = (timeoutMs: number) =>
-  conditionalRetry(isTransientDecisionError)(
-    300,
-    2,
+  conditionalRetryExponential(isTransientDecisionError)(
+    400,
+    3200,
+    3,
     postGeminiDecisionsOnce(timeoutMs),
   );
 
