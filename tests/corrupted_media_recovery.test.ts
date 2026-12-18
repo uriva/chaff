@@ -336,3 +336,177 @@ Deno.test(
     );
   },
 );
+
+Deno.test(
+  "callGeminiWithFixHistory recovers from lowercase 'Unsupported mime type' 400 by stripping matching parameterized attachment while preserving valid media",
+  async () => {
+    const badUri =
+      "https://storage.googleapis.com/example-bucket/attachments/reaction.json";
+    const validUri =
+      "https://storage.googleapis.com/example-bucket/attachments/valid.jpg";
+
+    const events: GeminiHistoryEvent[] = [
+      {
+        id: "ev-unsupported-mime",
+        type: "participant_utterance",
+        isOwn: false,
+        name: "user",
+        text: "Reaction payload",
+        attachments: [
+          {
+            kind: "file",
+            mimeType: "TEXT/vnd.google.email-reaction+json; charset=utf-8",
+            fileUri: badUri,
+            caption: "reaction",
+          },
+        ],
+        timestamp: 1_000,
+      },
+      {
+        id: "ev-valid-image",
+        type: "participant_utterance",
+        isOwn: false,
+        name: "user",
+        text: "Valid image",
+        attachments: [
+          {
+            kind: "file",
+            mimeType: "image/jpeg",
+            fileUri: validUri,
+            caption: "valid.jpg",
+          },
+        ],
+        timestamp: 2_000,
+      },
+    ];
+
+    const seenValidInFinalReq = { value: false };
+    const seenUnsupportedPlaceholder = { value: false };
+
+    const result = await pipe(
+      injectGeminiSdkExchange((_signal, { req }) => {
+        const parts = extractRequestParts(req.contents);
+        const uris = parts
+          .map((p) => p.fileData?.fileUri)
+          .filter((u): u is string => Boolean(u));
+        if (uris.includes(badUri)) {
+          const err = new Error(
+            '{"error":{"code":400,"message":"Unsupported mime type: text/vnd.google.email-reaction+json in contents.file_data. Only image/*, text/*, video/*, audio/*, and document MIME types are supported.","status":"INVALID_ARGUMENT"}}',
+          );
+          Object.assign(err, { status: 400 });
+          return Promise.reject(err);
+        }
+        seenValidInFinalReq.value = uris.includes(validUri);
+        seenUnsupportedPlaceholder.value = parts.some(
+          (p) =>
+            typeof p.text === "string" &&
+            p.text.includes("<unsupported file type removed:"),
+        );
+        return Promise.resolve({
+          parts: [{ text: "Recovered after stripping unsupported MIME." }],
+          finishReason: "STOP",
+        });
+      }),
+    )(() => callGeminiWithFixHistory()(events))();
+
+    assertEquals(
+      result.some(
+        (p) =>
+          p.type === "text" &&
+          p.text.includes("Recovered after stripping unsupported MIME."),
+      ),
+      true,
+    );
+    assert(
+      seenValidInFinalReq.value,
+      "Expected valid image attachment to remain after stripping unsupported MIME type",
+    );
+    assert(
+      seenUnsupportedPlaceholder.value,
+      "Expected unsupported MIME placeholder text in place of stripped attachment",
+    );
+  },
+);
+
+Deno.test(
+  "callGeminiWithFixHistory falls back to stripping attachments when 'Unsupported mime type' reports a MIME string that differs from stored attachment mimeType",
+  async () => {
+    const mismatchedUri =
+      "https://storage.googleapis.com/example-bucket/attachments/mismatched.bin";
+    const newerValidUri =
+      "https://storage.googleapis.com/example-bucket/attachments/newer.jpg";
+
+    const events: GeminiHistoryEvent[] = [
+      {
+        id: "ev-mismatched-mime-old",
+        type: "participant_utterance",
+        isOwn: false,
+        name: "user",
+        text: "Older mismatched attachment",
+        attachments: [
+          {
+            kind: "file",
+            mimeType: "text/custom-unmatched",
+            fileUri: mismatchedUri,
+            caption: "mismatched.bin",
+          },
+        ],
+        timestamp: 1_000,
+      },
+      {
+        id: "ev-mismatched-mime-new",
+        type: "participant_utterance",
+        isOwn: false,
+        name: "user",
+        text: "Newer attachment",
+        attachments: [
+          {
+            kind: "file",
+            mimeType: "text/another-custom",
+            fileUri: newerValidUri,
+            caption: "newer.jpg",
+          },
+        ],
+        timestamp: 2_000,
+      },
+    ];
+
+    const attempts = { count: 0 };
+
+    const result = await pipe(
+      injectGeminiSdkExchange((_signal, { req }) => {
+        attempts.count++;
+        const parts = extractRequestParts(req.contents);
+        const hasAnyFile = parts.some((p) =>
+          Boolean(p.fileData || p.inlineData)
+        );
+        if (hasAnyFile) {
+          const err = new Error(
+            '{"error":{"code":400,"message":"Unsupported mime type: application/x-server-detected in contents.file_data.","status":"INVALID_ARGUMENT"}}',
+          );
+          Object.assign(err, { status: 400 });
+          return Promise.reject(err);
+        }
+        return Promise.resolve({
+          parts: [{
+            text: "Recovered after falling back when MIME did not match.",
+          }],
+          finishReason: "STOP",
+        });
+      }),
+    )(() => callGeminiWithFixHistory()(events))();
+
+    assertEquals(
+      result.some(
+        (p) =>
+          p.type === "text" &&
+          p.text.includes("Recovered after falling back"),
+      ),
+      true,
+    );
+    assert(
+      attempts.count <= 4,
+      `Expected immediate fallback instead of 5 redundant retries, got ${attempts.count} attempts`,
+    );
+  },
+);

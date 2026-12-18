@@ -16,6 +16,7 @@ import {
 import { context, type Injection, type Injector } from "@uri/inject";
 import { coerce, conditionalRetry, empty, map, pipe, remove } from "gamla";
 import {
+  baseMimeType,
   emptyGeminiCandidateMessage,
   geminiBlockedMessage,
   is403PermissionError,
@@ -23,6 +24,7 @@ import {
   isMaxTokensError,
   isRetryableError,
   isRetryableUploadError,
+  isUnsupportedMimeTypeError,
   type ModelOpts,
   type ModelTier,
   normalizeError,
@@ -425,7 +427,10 @@ export const geminiGenJsonFromConvo: <T extends ZodType>(
         }
       }
     } catch (err) {
-      if (!is403PermissionError(normalizeError(err))) throw err;
+      const norm = normalizeError(err);
+      if (!is403PermissionError(norm) && !isUnsupportedMimeTypeError(norm)) {
+        throw err;
+      }
     }
   }
   return await callWithReq(safeContents);
@@ -631,7 +636,7 @@ const textLikeMimeTypes = new Set([
 ]);
 
 export const isTextLikeGeminiMimeType = (mimeType: string): boolean => {
-  const baseMime = mimeType.split(";")[0]?.trim().toLowerCase() ?? "";
+  const baseMime = baseMimeType(mimeType);
   return baseMime.startsWith("text/") || textLikeMimeTypes.has(baseMime);
 };
 
@@ -733,16 +738,32 @@ const textExtensions = [
   ".csv",
 ];
 
+export const geminiSupportedTextMimeTypes: ReadonlySet<string> = new Set([
+  "text/plain",
+  "text/html",
+  "text/css",
+  "text/javascript",
+  "text/csv",
+  "text/markdown",
+  "text/xml",
+]);
+
 export const normalizeMimeType = (
   mimeType: string,
   fileUri?: string,
 ): string => {
-  const normalized = mimeType.toLowerCase().trim();
-  const uriLower = fileUri?.toLowerCase().trim();
-  return normalized === "video/vnd.dlna.mpeg-tts" ||
-      (uriLower && textExtensions.some((ext) => uriLower.endsWith(ext)))
-    ? "text/plain"
-    : mimeType;
+  const baseMime = baseMimeType(mimeType);
+  const uriPath = fileUri?.split(/[?#]/)[0]?.toLowerCase().trim();
+  if (
+    baseMime === "video/vnd.dlna.mpeg-tts" ||
+    (uriPath && textExtensions.some((ext) => uriPath.endsWith(ext)))
+  ) {
+    return "text/plain";
+  }
+  if (baseMime.startsWith("text/")) {
+    return geminiSupportedTextMimeTypes.has(baseMime) ? baseMime : "text/plain";
+  }
+  return mimeType;
 };
 
 const directGcsMimePrefixes = ["image/", "audio/", "video/"];
@@ -751,7 +772,7 @@ export const isDirectGcsMediaAttachment = (
   uri: string,
   mimeType: string,
 ): boolean => {
-  const normalized = mimeType.toLowerCase().trim();
+  const normalized = baseMimeType(mimeType);
   return uri.startsWith("https://storage.googleapis.com/") &&
     (directGcsMimePrefixes.some((p) => normalized.startsWith(p)) ||
       normalized === "application/pdf");

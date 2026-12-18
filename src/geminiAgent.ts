@@ -87,12 +87,14 @@ import {
   stripJsonThought,
 } from "./jsonThought.ts";
 import {
+  baseMimeType,
   createRunAbortedError,
   is403PermissionError,
   isInvalidArgumentError,
   isRetryableError,
   isRunAbortedError,
   isSyntheticTimeoutError,
+  isUnsupportedMimeTypeError,
   normalizeError,
   stripAnsi,
   syntheticTimeoutMarker,
@@ -172,9 +174,6 @@ const isFileNotActiveError = (error: Error) =>
   error.message.includes("not in an ACTIVE state") ||
   (error.message.includes("FAILED_PRECONDITION") &&
     error.message.includes("File"));
-
-const isUnsupportedMimeTypeError = (error: Error) =>
-  error.message.includes("Unsupported MIME type");
 
 const isTokenLimitExceeded = (error: Error) =>
   "status" in error && (error as { status: number }).status === 400 &&
@@ -264,8 +263,11 @@ async (
   return filterOrphanedToolResults(sliced);
 };
 
+const unsupportedMimeTypeValuePattern =
+  /unsupported mime type:\s*([^"\\\s},;]+)/i;
+
 const extractUnsupportedMimeType = (error: Error): string | undefined => {
-  const match = error.message.match(/Unsupported MIME type:\s*([^"\\\s},]+)/);
+  const match = error.message.match(unsupportedMimeTypeValuePattern);
   return match ? match[1] : undefined;
 };
 
@@ -1686,11 +1688,14 @@ const stripAttachmentsByMimeType = (
   updatedHistory: GeminiHistoryEvent[];
   replacements: Record<string, GeminiHistoryEvent>;
 } => {
+  const targetBaseMime = baseMimeType(mimeType);
   const replacements: Record<string, GeminiHistoryEvent> = {};
   const updatedHistory = map(
     (event: GeminiHistoryEvent): GeminiHistoryEvent => {
       if (!("attachments" in event) || !event.attachments) return event;
-      const kept = event.attachments.filter((att) => att.mimeType !== mimeType);
+      const kept = event.attachments.filter((att) =>
+        baseMimeType(att.mimeType) !== targetBaseMime
+      );
       if (kept.length === event.attachments.length) return event;
       const placeholder = ` <unsupported file type removed: ${mimeType}>`;
       const updated = {
@@ -1750,38 +1755,65 @@ const stripAllNotActiveFiles = async (
   return callGemini(eventsToRequest(currentEvents), disableStreaming);
 };
 
-const stripAllUnsupportedMimeTypes = async (
+const isUnsupportedOrImageProcessingError = (err: Error): boolean =>
+  isUnsupportedMimeTypeError(err) || isImageProcessingOrInternalError(err);
+
+const stripAllUnsupportedMimeTypesAttempt = async (
+  attempt: number,
+  currentError: Error,
+  currentEvents: GeminiHistoryEvent[],
+  eventsToRequest: (events: GeminiHistoryEvent[]) => GenerateContentParameters,
+  disableStreaming?: boolean,
+): Promise<GeminiOutput> => {
+  const mimeType = attempt < 5
+    ? extractUnsupportedMimeType(currentError)
+    : undefined;
+  const stripped = mimeType
+    ? stripAttachmentsByMimeType(mimeType, currentEvents)
+    : undefined;
+  if (!mimeType || !stripped || empty(Object.keys(stripped.replacements))) {
+    return stripAllCorruptedFileAttachmentsAndRetry(
+      currentError,
+      currentEvents,
+      eventsToRequest,
+      disableStreaming,
+      isUnsupportedOrImageProcessingError,
+    );
+  }
+  console.warn(
+    `Stripping unsupported MIME type from history: ${mimeType}`,
+  );
+  try {
+    return await callGemini(
+      eventsToRequest(stripped.updatedHistory),
+      disableStreaming,
+    );
+  } catch (error) {
+    const err = normalizeError(error);
+    if (!isUnsupportedMimeTypeError(err)) throw err;
+    return stripAllUnsupportedMimeTypesAttempt(
+      attempt + 1,
+      err,
+      stripped.updatedHistory,
+      eventsToRequest,
+      disableStreaming,
+    );
+  }
+};
+
+const stripAllUnsupportedMimeTypes = (
   initialError: Error,
   events: GeminiHistoryEvent[],
   eventsToRequest: (events: GeminiHistoryEvent[]) => GenerateContentParameters,
   disableStreaming?: boolean,
-): Promise<GeminiOutput> => {
-  let currentEvents = events;
-  let currentError = initialError;
-  for (let attempt = 0; attempt < 5; attempt++) {
-    const mimeType = extractUnsupportedMimeType(currentError);
-    if (!mimeType) throw currentError;
-    console.warn(
-      `Stripping unsupported MIME type from history: ${mimeType}`,
-    );
-    const { updatedHistory } = stripAttachmentsByMimeType(
-      mimeType,
-      currentEvents,
-    );
-    currentEvents = updatedHistory;
-    try {
-      return await callGemini(
-        eventsToRequest(currentEvents),
-        disableStreaming,
-      );
-    } catch (error) {
-      const err = normalizeError(error);
-      if (!isUnsupportedMimeTypeError(err)) throw err;
-      currentError = err;
-    }
-  }
-  return callGemini(eventsToRequest(currentEvents), disableStreaming);
-};
+): Promise<GeminiOutput> =>
+  stripAllUnsupportedMimeTypesAttempt(
+    0,
+    initialError,
+    events,
+    eventsToRequest,
+    disableStreaming,
+  );
 
 const getCorruptedMediaText = (attachments: MediaAttachment[]) =>
   !empty(attachments)
@@ -1897,6 +1929,8 @@ const stripAllCorruptedFileAttachmentsAndRetry = async (
   events: GeminiHistoryEvent[],
   eventsToRequest: (events: GeminiHistoryEvent[]) => GenerateContentParameters,
   disableStreaming?: boolean,
+  isRetryableMediaError: (err: Error) => boolean =
+    isImageProcessingOrInternalError,
 ): Promise<GeminiOutput> => {
   const keepNewestId = newestMediaEventId(events);
   if (keepNewestId) {
@@ -1916,7 +1950,7 @@ const stripAllCorruptedFileAttachmentsAndRetry = async (
         );
       } catch (retryError) {
         const err = normalizeError(retryError);
-        if (!isImageProcessingOrInternalError(err)) throw err;
+        if (!isRetryableMediaError(err)) throw err;
       }
     }
   }

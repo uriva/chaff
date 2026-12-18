@@ -455,4 +455,27 @@ Deno.test("normalizeMimeType maps TypeScript and code files to text/plain", () =
     "text/plain",
   );
   assertEquals(normalizeMimeType("image/jpeg", "dog.jpg"), "image/jpeg");
+  assertEquals(
+    normalizeMimeType(
+      "text/vnd.google.email-reaction+json",
+      "https://storage.googleapis.com/bucket/abc-attachment?X-Goog-Signature=123",
+    ),
+    "text/plain",
+  );
+  assertEquals(
+    normalizeMimeType("text/calendar; charset=utf-8"),
+    "text/plain",
+  );
+  assertEquals(
+    normalizeMimeType("text/plain; charset=utf-8"),
+    "text/plain",
+  );
+  assertEquals(normalizeMimeType("text/csv"), "text/csv");
+  assertEquals(
+    normalizeMimeType(
+      "application/octet-stream",
+      "https://storage.googleapis.com/bucket/data.json?X-Goog-Signature=123",
+    ),
+    "text/plain",
+  );
 });

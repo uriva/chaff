@@ -150,6 +150,12 @@ export const is403PermissionError = (error: unknown) => {
     norm.message.includes("PERMISSION_DENIED");
 };
 
+export const isUnsupportedMimeTypeError = (error: unknown) =>
+  /unsupported mime type/i.test(normalizeError(error).message);
+
+export const baseMimeType = (mimeType: string): string =>
+  mimeType.split(";")[0]?.trim().toLowerCase() ?? "";
+
 export const isMaxTokensError = (error: unknown) =>
   normalizeError(error).message.includes("MAX_TOKENS");
 
