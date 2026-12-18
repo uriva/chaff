@@ -372,7 +372,6 @@ export const geminiGenJsonFromConvo: <T extends ZodType>(
         model: alternateGeminiModelVersion(req.model),
       });
     });
-  const cachedCall = cacher(execGenJson);
   const contents = pipe(openAiToGeminiMessage)(messages);
   if (empty(contents)) {
     throw new Error("Cannot call Gemini with empty contents");
@@ -381,8 +380,8 @@ export const geminiGenJsonFromConvo: <T extends ZodType>(
   const safeContents = lastMsg.role === "model"
     ? [...contents, { role: "user", parts: [{ text: "<continue>" }] }]
     : contents;
-  const callWithReq = (c: Content[]) =>
-    cachedCall({
+  const callWithReq = (c: Content[]) => {
+    const req: GenerateContentParameters = {
       model: geminiModelVersion(resolvedTier),
       config: {
         responseMimeType: "application/json",
@@ -401,7 +400,12 @@ export const geminiGenJsonFromConvo: <T extends ZodType>(
         ...(maxOutputTokens ? { maxOutputTokens } : {}),
       },
       contents: c,
+    };
+    return cacher((_key: GenerateContentParameters) => execGenJson(req))({
+      ...req,
+      model: resolvedTier,
     });
+  };
 
   if (attachments && attachments.length > 0) {
     try {

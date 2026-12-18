@@ -117,3 +117,51 @@ Deno.test("genJson falls back to alternate model when primary model persistently
     ),
   )();
 });
+
+Deno.test("genJson caches by tier rather than concrete model ID", async () => {
+  const capturedKeys: unknown[] = [];
+  const store: Record<string, unknown> = {};
+  const recordingCacher = (_cacheId: string): Injector =>
+    ((f: (...args: unknown[]) => Promise<unknown>) =>
+    async (...args: unknown[]) => {
+      capturedKeys.push(args[0]);
+      const key = JSON.stringify(args);
+      if (key in store) return store[key];
+      const value = await f(...args);
+      store[key] = value;
+      return value;
+    }) as Injector;
+  const modelsCalled: string[] = [];
+  const fakeGen = (req: { model: string }) => {
+    modelsCalled.push(req.model);
+    return Promise.resolve(fakeResponse(JSON.stringify({ answer: "cached" })));
+  };
+  await injectGeminiToken("unused-because-generate-is-faked")(
+    injectCacher(recordingCacher)(
+      // deno-lint-ignore no-explicit-any
+      injectGeminiGenerateContent(fakeGen as any)(async () => {
+        const first = await genJson(
+          { provider: "google", tier: "flash" },
+          "sys",
+          simpleSchema,
+        )("user");
+        const second = await genJson(
+          { provider: "google", tier: "flash" },
+          "sys",
+          simpleSchema,
+        )("user");
+        assertEquals(first, { answer: "cached" });
+        assertEquals(second, { answer: "cached" });
+        assertEquals(modelsCalled.length, 1);
+        assertEquals(
+          (capturedKeys[0] as { model: string }).model,
+          "flash",
+        );
+        assertEquals(
+          (capturedKeys[1] as { model: string }).model,
+          "flash",
+        );
+      }),
+    ),
+  )();
+});
