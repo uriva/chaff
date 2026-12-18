@@ -1,6 +1,6 @@
 {
   "name": "@uri/ai-utils",
-  "version": "0.4.58",
+  "version": "0.4.59",
   "minimumDependencyAge": 0,
   "license": "MIT",
   "exports": "./mod.ts",

@@ -24,15 +24,15 @@ const decisionProviders: DecisionProvider[] = [
   ...(Deno.env.get("GEMINI_API_KEY") ? ["gemini" as const] : []),
 ];
 
-Deno.test("geminiModelVersions sets pro to gemini-4-neon and flash to gemini-4-hydrogen", () => {
+Deno.test("geminiModelVersions sets pro to gemini-4-neon and flash to gemini-4-helium", () => {
   assertEquals(geminiProVersion, "gemini-4-neon");
-  assertEquals(geminiFlashVersion, "gemini-4-hydrogen");
+  assertEquals(geminiFlashVersion, "gemini-4-helium");
 });
 
 Deno.test("geminiModelVersion resolves lite, pro, and flash", () => {
   assertEquals(geminiModelVersion("lite"), "gemini-3.5-flash-lite");
   assertEquals(geminiModelVersion("pro"), "gemini-4-neon");
-  assertEquals(geminiModelVersion("flash"), "gemini-4-hydrogen");
+  assertEquals(geminiModelVersion("flash"), "gemini-4-helium");
 });
 
 Deno.test("routeTask falls back to flash when no token is present", async () => {
@@ -263,7 +263,7 @@ Deno.test("buildReq always uses flash model, omits thinkingLevel when undefined,
     "UTC",
     undefined,
   )([]);
-  assertEquals(defaultReq.model, "gemini-4-hydrogen");
+  assertEquals(defaultReq.model, "gemini-4-helium");
   assertEquals(
     "thinkingLevel" in (defaultReq.config?.thinkingConfig ?? {}),
     false,
@@ -281,7 +281,7 @@ Deno.test("buildReq always uses flash model, omits thinkingLevel when undefined,
     "UTC",
     undefined,
   )([]);
-  assertEquals(lowReq.model, "gemini-4-hydrogen");
+  assertEquals(lowReq.model, "gemini-4-helium");
   assertEquals(lowReq.config?.thinkingConfig?.thinkingLevel, ThinkingLevel.LOW);
   assertEquals(lowReq.config?.thinkingConfig?.includeThoughts, true);
   assertEquals(
@@ -296,7 +296,7 @@ Deno.test("buildReq always uses flash model, omits thinkingLevel when undefined,
     "UTC",
     undefined,
   )([]);
-  assertEquals(highReq.model, "gemini-4-hydrogen");
+  assertEquals(highReq.model, "gemini-4-helium");
   assertEquals(
     highReq.config?.thinkingConfig?.thinkingLevel,
     ThinkingLevel.HIGH,

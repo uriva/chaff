@@ -331,21 +331,39 @@ export const openrouterProviderForMaxPrice = (
   return Object.keys(cleaned).length > 0 ? { max_price: cleaned } : undefined;
 };
 
+export const defaultOpenRouterAutoExcludedModels: readonly string[] = [
+  "openai/*luna*",
+];
+
+export const isForbiddenOpenRouterModel = (model: string): boolean => {
+  const normalized = model.trim().toLowerCase();
+  return normalized.startsWith("openai/") && normalized.includes("luna");
+};
+
+export const assertAllowedOpenRouterModel = (model: string): void => {
+  if (isForbiddenOpenRouterModel(model)) {
+    throw new Error(`OpenRouter model "${model}" is forbidden by chaff`);
+  }
+};
+
 export const autoRouterPluginsForModel = (
   model: string,
   costTier?: OpenRouterAutoCostTier,
   excludedModels?: readonly string[],
 ): OpenRouterAutoRouterPlugin[] => {
-  const excluded = (excludedModels ?? [])
-    .map((m) => m.trim())
-    .filter(Boolean);
-  if (!costTier && empty(excluded)) return [];
   const id = model === "openrouter/auto"
     ? "auto-router"
     : model === "openrouter/auto-beta"
     ? "auto-beta-router"
     : undefined;
   if (!id) return [];
+  const excluded = Array.from(
+    new Set([
+      ...defaultOpenRouterAutoExcludedModels,
+      ...(excludedModels ?? []).map((m) => m.trim()).filter(Boolean),
+    ]),
+  );
+  if (!costTier && empty(excluded)) return [];
   return [{
     id,
     ...(costTier ? { cost_tier: costTier } : {}),
@@ -369,19 +387,23 @@ export const openrouterClient = () =>
 
 const createOpenRouterResponse = (
   req: OpenRouterResponseRequest,
-): Promise<OpenRouterResponseObject> =>
-  openrouterClient().responses.create(
+): Promise<OpenRouterResponseObject> => {
+  assertAllowedOpenRouterModel(req.model);
+  return openrouterClient().responses.create(
     // deno-lint-ignore no-explicit-any
     { ...req, stream: false } as any,
   ) as unknown as Promise<OpenRouterResponseObject>;
+};
 
 const createOpenRouterResponseStream = (
   req: OpenRouterResponseRequest,
-): Promise<AsyncIterable<OpenRouterStreamEvent>> =>
-  openrouterClient().responses.create(
+): Promise<AsyncIterable<OpenRouterStreamEvent>> => {
+  assertAllowedOpenRouterModel(req.model);
+  return openrouterClient().responses.create(
     // deno-lint-ignore no-explicit-any
     { ...req, stream: true } as any,
   ) as unknown as Promise<AsyncIterable<OpenRouterStreamEvent>>;
+};
 
 const openrouterResponseInjection: Injection<typeof createOpenRouterResponse> =
   context(createOpenRouterResponse);

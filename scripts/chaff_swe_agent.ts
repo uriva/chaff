@@ -284,7 +284,7 @@ if (import.meta.main) {
   }
 
   const workdir = args.workdir ? resolve(args.workdir) : Deno.cwd();
-  const model = (args.model || "gemini-4-hydrogen").replace(/^google\//, "");
+  const model = (args.model || "gemini-4-helium").replace(/^google\//, "");
   const thinkingLevel = parseThinking(args.thinking ?? "high");
 
   const usage: UsageStats = {

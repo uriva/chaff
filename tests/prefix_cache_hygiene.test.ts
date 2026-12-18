@@ -844,7 +844,7 @@ Deno.test(
       mode: RequestCacheControlMode.OFF,
     });
     assertEquals(captured[1].config?.cacheControl, undefined);
-    assertEquals(captured[2].model, "gemini-4-hydrogen");
+    assertEquals(captured[2].model, "gemini-4-helium");
     assertEquals(captured[2].config?.cacheControl, {
       mode: RequestCacheControlMode.OFF,
     });

@@ -1,8 +1,10 @@
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertThrows } from "@std/assert";
 import type { Injector } from "@uri/inject";
 import { pipe } from "gamla";
 import {
+  assertAllowedOpenRouterModel,
   autoRouterPluginsForModel,
+  defaultOpenRouterAutoExcludedModels,
   genJson,
   hasOpenRouterToken,
   type HistoryEvent,
@@ -20,6 +22,7 @@ import {
   injectOutputEvent,
   injectTokenUsage,
   inspectMediaUrlToolName,
+  isForbiddenOpenRouterModel,
   noResponseTag,
   openrouterModelVersion,
   openrouterProviderForMaxPrice,
@@ -99,7 +102,10 @@ Deno.test("buildOpenRouterReq defaults to openrouter/auto, stateless mode, maps 
   assertEquals(defaultReq.model, "openrouter/auto");
   assertEquals(defaultReq.store, false);
   assertEquals(defaultReq.reasoning, undefined);
-  assertEquals(defaultReq.plugins, undefined);
+  assertEquals(defaultReq.plugins, [{
+    id: "auto-router",
+    excluded_models: [...defaultOpenRouterAutoExcludedModels],
+  }]);
   assertEquals(defaultReq.tools?.length, 1);
   assertEquals(defaultReq.tools?.[0].type, "function");
   assertEquals(defaultReq.tools?.[0].name, "get_weather");
@@ -127,7 +133,11 @@ Deno.test("buildOpenRouterReq defaults to openrouter/auto, stateless mode, maps 
     )(events)
   )();
 
-  assertEquals(lowTierReq.plugins, [{ id: "auto-router", cost_tier: "low" }]);
+  assertEquals(lowTierReq.plugins, [{
+    id: "auto-router",
+    cost_tier: "low",
+    excluded_models: [...defaultOpenRouterAutoExcludedModels],
+  }]);
   assertEquals(lowTierReq.reasoning, { effort: "low" });
   assertEquals(lowTierReq.max_output_tokens, 4000);
   assertEquals(lowTierReq.tools, undefined);
@@ -149,7 +159,11 @@ Deno.test("buildOpenRouterReq defaults to openrouter/auto, stateless mode, maps 
   assertEquals(nonAutoModelReq.plugins, undefined);
 
   assertEquals(autoRouterPluginsForModel("openrouter/auto-beta", "medium"), [
-    { id: "auto-beta-router", cost_tier: "medium" },
+    {
+      id: "auto-beta-router",
+      cost_tier: "medium",
+      excluded_models: [...defaultOpenRouterAutoExcludedModels],
+    },
   ]);
   assertEquals(
     autoRouterPluginsForModel("openrouter/auto", "low", [
@@ -159,7 +173,10 @@ Deno.test("buildOpenRouterReq defaults to openrouter/auto, stateless mode, maps 
     [{
       id: "auto-router",
       cost_tier: "low",
-      excluded_models: ["example/bad-model"],
+      excluded_models: [
+        ...defaultOpenRouterAutoExcludedModels,
+        "example/bad-model",
+      ],
     }],
   );
   assertEquals(
@@ -168,12 +185,32 @@ Deno.test("buildOpenRouterReq defaults to openrouter/auto, stateless mode, maps 
     ]),
     [{
       id: "auto-router",
-      excluded_models: ["example/bad-model"],
+      excluded_models: [
+        ...defaultOpenRouterAutoExcludedModels,
+        "example/bad-model",
+      ],
+    }],
+  );
+  assertEquals(
+    autoRouterPluginsForModel("openrouter/auto", "low", [
+      ...defaultOpenRouterAutoExcludedModels,
+      "example/bad-model",
+    ]),
+    [{
+      id: "auto-router",
+      cost_tier: "low",
+      excluded_models: [
+        ...defaultOpenRouterAutoExcludedModels,
+        "example/bad-model",
+      ],
     }],
   );
   assertEquals(
     autoRouterPluginsForModel("openrouter/auto", undefined, ["  ", ""]),
-    [],
+    [{
+      id: "auto-router",
+      excluded_models: [...defaultOpenRouterAutoExcludedModels],
+    }],
   );
   assertEquals(
     autoRouterPluginsForModel("openai/gpt-6-luna", "low", [
@@ -181,6 +218,31 @@ Deno.test("buildOpenRouterReq defaults to openrouter/auto, stateless mode, maps 
     ]),
     [],
   );
+
+  assertEquals(isForbiddenOpenRouterModel("openai/gpt-6-luna"), true);
+  assertEquals(isForbiddenOpenRouterModel("openai/gpt-5.6-luna"), true);
+  assertEquals(isForbiddenOpenRouterModel("openai/gpt-6-luna-pro"), true);
+  assertEquals(isForbiddenOpenRouterModel("OPENAI/GPT-6-LUNA"), true);
+  assertEquals(isForbiddenOpenRouterModel("openrouter/auto"), false);
+  assertEquals(isForbiddenOpenRouterModel("openai/gpt-6.2-sol"), false);
+  assertEquals(
+    isForbiddenOpenRouterModel("deepseek/deepseek-v4.1-flash-1017"),
+    false,
+  );
+  assertEquals(isForbiddenOpenRouterModel("sao10k/l3-lunaris-8b"), false);
+  assertThrows(
+    () => assertAllowedOpenRouterModel("openai/gpt-6-luna"),
+    Error,
+    "forbidden",
+  );
+  assertThrows(
+    () => assertAllowedOpenRouterModel("OPENAI/GPT-6-LUNA-PRO"),
+    Error,
+    "forbidden",
+  );
+  assertAllowedOpenRouterModel("openrouter/auto");
+  assertAllowedOpenRouterModel("openai/gpt-6.2-sol");
+  assertAllowedOpenRouterModel("sao10k/l3-lunaris-8b");
 
   const excludedReq = await pipe(
     injectOpenRouterAutoCostTier("low"),
@@ -197,7 +259,10 @@ Deno.test("buildOpenRouterReq defaults to openrouter/auto, stateless mode, maps 
   assertEquals(excludedReq.plugins, [{
     id: "auto-router",
     cost_tier: "low",
-    excluded_models: ["example/bad-model"],
+    excluded_models: [
+      ...defaultOpenRouterAutoExcludedModels,
+      "example/bad-model",
+    ],
   }]);
 });
 
@@ -451,6 +516,7 @@ Deno.test("runAgent with provider='openrouter' streams deltas, executes tools, a
   assertEquals(capturedReqs[0].plugins, [{
     id: "auto-router",
     cost_tier: "low",
+    excluded_models: [...defaultOpenRouterAutoExcludedModels],
   }]);
   assertEquals(streamedThinking, ["Need to add."]);
   assertEquals(streamedChunks, ["The sum is ", "7."]);
@@ -619,7 +685,10 @@ Deno.test("genJson with provider='openrouter' sends json_schema and attaches aut
   assertEquals(capturedReqs[0].plugins, [{
     id: "auto-router",
     cost_tier: "low",
-    excluded_models: ["example/bad-model"],
+    excluded_models: [
+      ...defaultOpenRouterAutoExcludedModels,
+      "example/bad-model",
+    ],
   }]);
   assertEquals(capturedReqs[0].reasoning, { effort: "low" });
   assertEquals(capturedReqs[0].text?.format.type, "json_schema");
@@ -973,7 +1042,11 @@ Deno.test("injectOpenRouterMaxPrice attaches provider.max_price to agent and gen
       undefined,
     )([participantUtteranceTurn({ name: "User", text: "Hello" })])
   )();
-  assertEquals(req.plugins, [{ id: "auto-router", cost_tier: "low" }]);
+  assertEquals(req.plugins, [{
+    id: "auto-router",
+    cost_tier: "low",
+    excluded_models: [...defaultOpenRouterAutoExcludedModels],
+  }]);
   assertEquals(req.provider, { max_price: { prompt: 0.28, completion: 0.5 } });
 
   const capturedJsonReqs: OpenRouterResponseRequest[] = [];

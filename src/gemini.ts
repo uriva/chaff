@@ -257,7 +257,7 @@ type GeminiModelVersions = {
 
 const defaultGeminiModelVersions: GeminiModelVersions = {
   pro: "gemini-4-neon",
-  flash: "gemini-4-hydrogen",
+  flash: "gemini-4-helium",
   lite: "gemini-3.5-flash-lite",
   fallback: "gemini-3.5-flash-lite",
 };

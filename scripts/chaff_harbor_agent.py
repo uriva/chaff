@@ -62,7 +62,7 @@ class ChaffAgent(BaseInstalledAgent):
         if self._extra_env:
             env.update(self._extra_env)
 
-        model = self.model_name or "google/gemini-4-hydrogen"
+        model = self.model_name or "google/gemini-4-helium"
         cmd = (
             f"{REMOTE_BINARY_PATH} "
             f"--task {shlex.quote(instruction)} "
