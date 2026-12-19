@@ -3895,10 +3895,10 @@ export const createSkillTools = (
   const runCommandTool = tool({
     name: runCommandToolName,
     description:
-      "Execute a tool from a specific skill (NOT a shell/bash command). Format: skillName/toolName",
+      "Execute a tool from a specific skill. Format: skillName/toolName",
     parameters: z.object({
       command: z.string().describe(
-        "The skill tool name in format skillName/toolName (not a shell command)",
+        "The command in format skillName/toolName",
       ),
       params: z.any().describe("The parameters for the tool"),
       spinnerText: z.string().optional().describe(spinnerTextDescription),
