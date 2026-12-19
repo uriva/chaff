@@ -37,11 +37,12 @@ export const getSpillThreshold = (
   return minThreshold;
 };
 
+export const compactedToolResultMarker =
+  "[Because time has passed, this tool result has been compacted";
+
 const isCompactedToolResult = (text: string | undefined): boolean =>
   typeof text === "string" &&
-  (text.includes(
-    "Because time has passed, this tool result has been compacted",
-  ) ||
+  (text.includes(compactedToolResultMarker.slice(1)) ||
     text.startsWith("[Because time has passed") ||
     text.includes("Memory TLDR:"));
 
@@ -199,14 +200,27 @@ export const compactedToolCallArgsMarker = "[Compacted argument";
 const toolCallArgsScratchPrefix = "args-";
 const maxInlineCompactedArgChars = 400;
 
+const isStandaloneCompactedArgPlaceholder = (trimmed: string): boolean =>
+  trimmed.startsWith(compactedToolCallArgsMarker) &&
+  trimmed.indexOf("]") === trimmed.length - 1;
+
+const isStandaloneCompactedResultPlaceholder = (trimmed: string): boolean =>
+  trimmed.startsWith(compactedToolResultMarker) &&
+  trimmed.endsWith("]");
+
 export const isCompactedToolCallArgsPlaceholderString = (
   value: string,
 ): boolean => {
   const trimmed = value.trim();
-  return trimmed.startsWith(compactedToolCallArgsMarker) &&
-    trimmed.indexOf("]") === trimmed.length - 1 &&
-    trimmed.includes(
-      `${readScratchFileToolName}("${toolCallArgsScratchPrefix}`,
+  if (
+    isStandaloneCompactedArgPlaceholder(trimmed) ||
+    isStandaloneCompactedResultPlaceholder(trimmed)
+  ) {
+    return true;
+  }
+  return trimmed.includes(compactedToolCallArgsMarker) &&
+    trimmed.split("\n").some((line) =>
+      isStandaloneCompactedArgPlaceholder(line.trim())
     );
 };
 

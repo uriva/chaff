@@ -18,6 +18,7 @@ import {
 } from "../mod.ts";
 import { injectGeminiToken } from "../src/gemini.ts";
 import { genJsonOverride } from "../src/genJson.ts";
+import { containsCompactedToolCallArgsPlaceholder } from "../src/continuousCompaction.ts";
 import { agentDeps } from "../test_helpers.ts";
 
 Deno.test(
@@ -580,6 +581,108 @@ Deno.test(
       invokedPrompts,
       [proseQuotingPlaceholder],
       "Multi-sentence prompt quoting a compacted placeholder in prose must not be blocked",
+    );
+  },
+);
+
+Deno.test(
+  "containsCompactedToolCallArgsPlaceholder blocks compacted tool results, shortened arg placeholders, and standalone embedded placeholder lines while allowing prose",
+  () => {
+    assert(
+      containsCompactedToolCallArgsPlaceholder({
+        content:
+          "[Because time has passed, this tool result has been compacted to save space. This is what you remember from this execution: summary]",
+      }),
+    );
+    assert(
+      containsCompactedToolCallArgsPlaceholder({
+        content: "[Compacted argument (3848 chars — omitted from history)]",
+      }),
+    );
+    assert(
+      containsCompactedToolCallArgsPlaceholder({
+        command:
+          'cat <<EOF > out.txt\n[Compacted argument (3848 chars — omitted from history; do NOT pass this placeholder into new tool calls; inspect original via read_scratch_file("args-call_1"))]\nEOF',
+      }),
+    );
+    assert(
+      !containsCompactedToolCallArgsPlaceholder({
+        prompt:
+          'Please inspect why [Compacted argument (3848 chars) — read full args via read_scratch_file("args-call_999")] appeared in history.',
+      }),
+    );
+  },
+);
+
+Deno.test(
+  "run_command with a long raw shell string truncates preview and surfaces the command-taking skill tool up front",
+  async () => {
+    const history: HistoryEvent[] = [
+      participantUtteranceTurn({
+        name: "user",
+        text: "Check the server logs.",
+      }),
+    ];
+    const bashSkill: Skill = {
+      name: "code_execution",
+      description: "Run shell commands",
+      instructions: "Use code_execution/bash to execute shell commands.",
+      tools: [
+        tool({
+          name: "bash",
+          description: "Run a bash command",
+          parameters: z.object({ command: z.string() }),
+          handler: ({ command }) => Promise.resolve(`ran: ${command}`),
+        }),
+      ],
+    };
+    const longShellCommand = `node -e "console.log('${
+      "x".repeat(220)
+    }')" && ls -la`;
+    const seenToolResults: string[] = [];
+    const state = { step: 0 };
+    await pipe(
+      injectCallModel((receivedHistory) => {
+        receivedHistory.forEach((e) => {
+          if (e.type === "tool_result") seenToolResults.push(e.result);
+        });
+        state.step++;
+        if (state.step === 1) {
+          return Promise.resolve([
+            toolUseTurn({
+              id: "call-raw-shell",
+              name: "run_command",
+              args: { command: longShellCommand, params: {} },
+            }),
+          ]);
+        }
+        return Promise.resolve([ownUtteranceTurn("Checked.")]);
+      }),
+      agentDeps(history),
+    )(() =>
+      runAgent({
+        provider: "moonshot",
+        maxIterations: 4,
+        tools: [],
+        skills: [bashSkill],
+        prompt: "You are a helpful assistant.",
+        timezoneIANA: "UTC",
+      })
+    )();
+
+    const errResult = seenToolResults.find((r) =>
+      r.includes("Invalid command format.")
+    );
+    assert(errResult, "Expected Invalid command format tool result");
+    assert(
+      errResult.includes(
+        'Use command="code_execution/bash" with params={"command": "..."}.',
+      ),
+      `Expected code_execution/bash hint, got: ${errResult}`,
+    );
+    assert(
+      errResult.includes("...") && !errResult.includes("&& ls -la"),
+      `Expected long shell command preview to be truncated, got: ${errResult}`,
     );
   },
 );

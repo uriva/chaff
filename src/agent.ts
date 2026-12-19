@@ -1518,7 +1518,7 @@ async <T extends ZodType>(fc: FunctionCall): Promise<
     return {
       toolCallId,
       result:
-        'Error: Tool arguments contain a history-compaction placeholder ("[Compacted argument ...]"). Compaction placeholders are display-only markers for past tool calls in history and are NOT expanded by the runtime. Re-emit the tool call with the actual full argument content (or call read_scratch_file first if you need to inspect a previous argument).',
+        'Error: Tool arguments contain a history-compaction placeholder ("[Compacted argument ...]" or "[Because time has passed, this tool result has been compacted ...]"). Compaction placeholders are display-only markers for past turns in history and are NOT expanded by the runtime. Re-emit the tool call with the actual full argument content (or call read_scratch_file first if you need to inspect a previous argument or result).',
     };
   }
   let normalizedName = name;
@@ -3895,10 +3895,10 @@ export const createSkillTools = (
   const runCommandTool = tool({
     name: runCommandToolName,
     description:
-      "Execute a tool from a specific skill. Format: skillName/toolName",
+      "Execute a tool from a specific skill (NOT a shell/bash command). Format: skillName/toolName",
     parameters: z.object({
       command: z.string().describe(
-        "The command in format skillName/toolName",
+        "The skill tool name in format skillName/toolName (not a shell command)",
       ),
       params: z.any().describe("The parameters for the tool"),
       spinnerText: z.string().optional().describe(spinnerTextDescription),
@@ -3976,7 +3976,10 @@ export const createSkillTools = (
         const example = cmdTool
           ? ` Use command="${cmdTool}" with params={"command": "..."}.`
           : "";
-        return `Invalid command format. Expected "skillName/toolName" (with tool arguments inside params), got "${command}".${example} Available skills: ${skillNames}`;
+        const preview = command.length > 120
+          ? `${command.slice(0, 120)}...`
+          : command;
+        return `Invalid command format. Expected "skillName/toolName" (with tool arguments inside params).${example} Got "${preview}". Available skills: ${skillNames}`;
       }
       if (lastSep === -1) {
         return `Invalid command format. Expected "skillName/toolName", got "${command}". Available skills: ${skillNames}`;
