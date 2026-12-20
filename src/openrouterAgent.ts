@@ -975,6 +975,7 @@ const rawCallOpenRouter = async ({
     await reportTokenUsage(
       openrouterUsageToTokenUsage(response.usage),
       req.model,
+      response.model,
     );
     const parsed = parseOpenRouterOutputItems(
       response.output ?? [],
@@ -1071,6 +1072,7 @@ const rawCallOpenRouter = async ({
   await reportTokenUsage(
     openrouterUsageToTokenUsage(completedRef.response?.usage),
     req.model,
+    completedRef.response?.model,
   );
 
   if (completedRef.response) {

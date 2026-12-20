@@ -128,12 +128,19 @@ export const injectPromptBlockedLogger = promptBlocked.inject;
 export type TokenUsage = GenerateContentResponseUsageMetadata;
 
 const tokenUsage: Injection<
-  (usage: TokenUsage, model: string) => void | Promise<void>
-> = context((_: TokenUsage, _2: string) => {});
+  (
+    usage: TokenUsage,
+    model: string,
+    resolvedModel?: string,
+  ) => void | Promise<void>
+> = context((_: TokenUsage, _2: string, _3?: string) => {});
 
 export const injectTokenUsage = tokenUsage.inject;
-export const reportTokenUsage = (usage: TokenUsage, model: string) =>
-  tokenUsage.access(usage, model);
+export const reportTokenUsage = (
+  usage: TokenUsage,
+  model: string,
+  resolvedModel?: string,
+) => tokenUsage.access(usage, model, resolvedModel);
 
 const finishReasonSink: Injection<(reason: string) => void> = context(
   (_: string) => {},

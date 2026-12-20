@@ -410,7 +410,11 @@ Deno.test("runAgent with provider='openrouter' streams deltas, executes tools, a
   const capturedReqs: OpenRouterResponseRequest[] = [];
   const streamedChunks: string[] = [];
   const streamedThinking: string[] = [];
-  const reportedUsage: Array<{ usage: TokenUsage; model: string }> = [];
+  const reportedUsage: Array<{
+    usage: TokenUsage;
+    model: string;
+    resolvedModel?: string;
+  }> = [];
 
   const addTool = tool({
     name: "add",
@@ -427,8 +431,8 @@ Deno.test("runAgent with provider='openrouter' streams deltas, executes tools, a
       return Promise.resolve();
     }),
     injectOpenRouterAutoCostTier("low"),
-    injectTokenUsage((usage, model) => {
-      reportedUsage.push({ usage, model });
+    injectTokenUsage((usage, model, resolvedModel) => {
+      reportedUsage.push({ usage, model, resolvedModel });
     }),
     injectOpenRouterResponseStream((req) => {
       capturedReqs.push(req);
@@ -523,6 +527,7 @@ Deno.test("runAgent with provider='openrouter' streams deltas, executes tools, a
   assertEquals(reportedUsage, [
     {
       model: openrouterModelVersion,
+      resolvedModel: "openai/gpt-6.2-sol",
       usage: {
         promptTokenCount: 100,
         cachedContentTokenCount: 20,
@@ -533,6 +538,7 @@ Deno.test("runAgent with provider='openrouter' streams deltas, executes tools, a
     },
     {
       model: openrouterModelVersion,
+      resolvedModel: "z-ai/glm-5.4",
       usage: {
         promptTokenCount: 140,
         candidatesTokenCount: 12,
@@ -562,8 +568,13 @@ Deno.test("openrouterAgentCaller handles disableStreaming and [no response]", as
     disableStreaming: true,
   });
 
+  const nonStreamReported: Array<{ model: string; resolvedModel?: string }> =
+    [];
   const emptyOut = await pipe(
     injectMetadataStore(noopMetadataStore),
+    injectTokenUsage((_usage, model, resolvedModel) => {
+      nonStreamReported.push({ model, resolvedModel });
+    }),
     injectOpenRouterResponse((): Promise<OpenRouterResponseObject> =>
       Promise.resolve({
         id: "gen-empty",
@@ -580,6 +591,10 @@ Deno.test("openrouterAgentCaller handles disableStreaming and [no response]", as
 
   assertEquals(emptyOut.length, 1);
   assertEquals(emptyOut[0].type, "do_nothing");
+  assertEquals(nonStreamReported, [{
+    model: openrouterModelVersion,
+    resolvedModel: "openai/gpt-6-luna",
+  }]);
 
   const taggedOut = await pipe(
     injectMetadataStore(noopMetadataStore),
