@@ -2922,12 +2922,13 @@ export const stalePlainThoughtDigest = (text: string, timestamp: number) =>
 
 const digestStalePlainThought = (
   lastParticipantTimestamp: number,
+  referenceTime: number,
 ) =>
 (e: HistoryEvent): HistoryEvent => {
   if (e.type !== "own_thought") return e;
   if (e.modelMetadata) return e;
   if (isCompactedSummaryText(e.text)) return e;
-  if (generateTimestamp() - e.timestamp <= stalePlainThoughtRetentionMs) {
+  if (referenceTime - e.timestamp <= stalePlainThoughtRetentionMs) {
     return e;
   }
   if (e.timestamp < lastParticipantTimestamp) return e;
@@ -2959,6 +2960,7 @@ const pendingDeferredAcknowledgement =
 export const normalizeHistoryForModel = (
   history: HistoryEvent[],
   deferredToolNames?: ReadonlySet<string>,
+  referenceTime: number = generateTimestamp(),
 ): HistoryEvent[] => {
   const lastParticipantUtterance = [...history].reverse().find(
     (e) => e.type === "participant_utterance",
@@ -2966,7 +2968,7 @@ export const normalizeHistoryForModel = (
   const lastParticipantTimestamp = lastParticipantUtterance?.timestamp ?? 0;
 
   const digestedHistory = history.map(
-    digestStalePlainThought(lastParticipantTimestamp),
+    digestStalePlainThought(lastParticipantTimestamp, referenceTime),
   );
 
   const filteredHistory = digestedHistory.filter((e) => {
@@ -3173,14 +3175,51 @@ export type ProjectHistoryOptions = {
     resultText: string,
   ) => Promise<string>;
   activeTurnStartedAt?: number;
+  priorEventIds?: ReadonlySet<string>;
 };
 
+export type ActiveTurnContext = {
+  startedAt: number;
+  priorEventIds: ReadonlySet<string>;
+};
+
+const activeTurnContext: Injection<() => ActiveTurnContext | undefined> =
+  context((): ActiveTurnContext | undefined => undefined);
+
+export const accessActiveTurnContext = activeTurnContext.access;
+
 export const maxRetainedToolResultMediaEvents = 3;
+export const maxActiveTurnToolResultMediaEvents = 10;
 export const maxRetainedParticipantMediaEvents = 3;
 export const omittedToolMediaNoticePrefix = "[Previously viewed media omitted:";
 export const omittedParticipantMediaNoticePrefix =
   "[Earlier user media omitted:";
 export const estimatedMediaAttachmentTokens = 1_100;
+export const estimatedPdfAttachmentTokens = 6_000;
+
+export type ToolMediaPruneOptions = {
+  activeTurnStartedAt?: number;
+  priorEventIds?: ReadonlySet<string>;
+  maxActiveTurnRetained?: number;
+};
+
+export type ParticipantMediaPruneOptions = {
+  settledGapMs?: number;
+  activeTurnStartedAt?: number;
+  priorEventIds?: ReadonlySet<string>;
+};
+
+const makeIsPriorEvent = (
+  options?: {
+    activeTurnStartedAt?: number;
+    priorEventIds?: ReadonlySet<string>;
+  },
+): ((e: HistoryEvent) => boolean) | undefined =>
+  options?.priorEventIds
+    ? (e) => options.priorEventIds!.has(e.id)
+    : options?.activeTurnStartedAt !== undefined
+    ? (e) => e.timestamp < options.activeTurnStartedAt!
+    : undefined;
 
 const mediaAttachmentDedupeKeys = (
   attachments: MediaAttachment[],
@@ -3255,28 +3294,19 @@ const renderedToolAttachments =
       ),
     );
 
-export const pruneOldToolResultMedia = (
+const selectRetainedToolMediaIndices = (
   events: HistoryEvent[],
-  maxRetained = maxRetainedToolResultMediaEvents,
-): HistoryEvent[] => {
-  const inspectIds = inspectMediaCallIds(events);
-  const getRendered = renderedToolAttachments(inspectIds);
-  const mediaToolResultIndices = events.reduce<number[]>(
-    (acc, e, idx) =>
-      e.type === "tool_result" && nonempty(getRendered(e))
-        ? [...acc, idx]
-        : acc,
-    [],
-  );
-  if (empty(mediaToolResultIndices)) return events;
-
-  const lastNonToolResultIdx = events.findLastIndex(
-    (e) => e.type !== "tool_result",
-  );
-  const trailingBatchCallIds = unreadTrailingBatchCallIds(events);
+  indices: number[],
+  getRendered: (
+    event: Extract<HistoryEvent, { type: "tool_result" }>,
+  ) => MediaAttachment[],
+  maxRetained: number,
+  lastNonToolResultIdx: number,
+  trailingBatchCallIds: ReadonlySet<string>,
+): Set<number> => {
   const seenKeys = new Set<string>();
   const keptIndices = new Set<number>();
-  [...mediaToolResultIndices].reverse().forEach((idx) => {
+  [...indices].reverse().forEach((idx) => {
     const ev = events[idx];
     if (ev.type !== "tool_result") return;
     const rendered = getRendered(ev);
@@ -3295,6 +3325,64 @@ export const pruneOldToolResultMedia = (
       keptIndices.add(idx);
     }
   });
+  return keptIndices;
+};
+
+export const pruneOldToolResultMedia = (
+  events: HistoryEvent[],
+  maxRetained = maxRetainedToolResultMediaEvents,
+  options?: ToolMediaPruneOptions,
+): HistoryEvent[] => {
+  const inspectIds = inspectMediaCallIds(events);
+  const getRendered = renderedToolAttachments(inspectIds);
+  const mediaToolResultIndices = events.reduce<number[]>(
+    (acc, e, idx) =>
+      e.type === "tool_result" && nonempty(getRendered(e))
+        ? [...acc, idx]
+        : acc,
+    [],
+  );
+  if (empty(mediaToolResultIndices)) return events;
+
+  const isPriorEvent = makeIsPriorEvent(options);
+  const activeCap = options?.maxActiveTurnRetained ??
+    maxActiveTurnToolResultMediaEvents;
+
+  const keptPriorIndices = isPriorEvent
+    ? selectRetainedToolMediaIndices(
+      events,
+      mediaToolResultIndices.filter((idx) => isPriorEvent(events[idx])),
+      getRendered,
+      maxRetained,
+      events.findLastIndex((e) => isPriorEvent(e) && e.type !== "tool_result"),
+      unreadTrailingBatchCallIds(events.filter(isPriorEvent)),
+    )
+    : undefined;
+  const activeIndices = isPriorEvent
+    ? mediaToolResultIndices.filter((idx) => !isPriorEvent(events[idx]))
+    : [];
+  const keptActiveIndices = isPriorEvent
+    ? (activeIndices.length <= activeCap
+      ? new Set(activeIndices)
+      : selectRetainedToolMediaIndices(
+        events,
+        activeIndices,
+        getRendered,
+        activeCap,
+        events.findLastIndex((e) => e.type !== "tool_result"),
+        unreadTrailingBatchCallIds(events),
+      ))
+    : undefined;
+  const keptIndices = isPriorEvent
+    ? new Set([...(keptPriorIndices ?? []), ...(keptActiveIndices ?? [])])
+    : selectRetainedToolMediaIndices(
+      events,
+      mediaToolResultIndices,
+      getRendered,
+      maxRetained,
+      events.findLastIndex((e) => e.type !== "tool_result"),
+      unreadTrailingBatchCallIds(events),
+    );
 
   if (keptIndices.size === mediaToolResultIndices.length) return events;
 
@@ -3312,7 +3400,10 @@ export const pruneOldToolResultMedia = (
     const remaining = (event.attachments ?? []).filter(
       (att) => !isRenderedToolAttachment(isInspectCall)(att),
     );
-    const notice = formatOmittedToolMediaNotice(rendered, maxRetained);
+    const capForNotice = isPriorEvent && !isPriorEvent(event)
+      ? activeCap
+      : maxRetained;
+    const notice = formatOmittedToolMediaNotice(rendered, capForNotice);
     const nextResult = event.result.includes(omittedToolMediaNoticePrefix)
       ? event.result
       : `${event.result}\n${notice}`;
@@ -3354,9 +3445,28 @@ const isParticipantMediaEvent = (
     e.type === "participant_edit_message") &&
   nonempty(e.attachments ?? []);
 
+const isReinspectableFileAttachment = (att: MediaAttachment): boolean =>
+  att.kind === "file" && Boolean(att.fileUri.trim());
+
+const findLastSessionStartIdx = (
+  events: HistoryEvent[],
+  positions: number[],
+  settledGapMs: number,
+): number =>
+  positions.reduce(
+    (startIdx, pos, i) =>
+      i > 0 &&
+        events[pos].timestamp - events[positions[i - 1]].timestamp >=
+          settledGapMs
+        ? pos
+        : startIdx,
+    0,
+  );
+
 export const pruneOldParticipantMedia = (
   events: HistoryEvent[],
   maxRetained = maxRetainedParticipantMediaEvents,
+  options?: ParticipantMediaPruneOptions,
 ): HistoryEvent[] => {
   const participantMediaIndices = events.reduce<number[]>(
     (acc, e, idx) => (isParticipantMediaEvent(e) ? [...acc, idx] : acc),
@@ -3364,26 +3474,52 @@ export const pruneOldParticipantMedia = (
   );
   if (empty(participantMediaIndices)) return events;
 
+  const isPriorEvent = makeIsPriorEvent(options);
+  const settledGapMs = options?.settledGapMs ?? defaultSegmentGapMs;
+  const evalPositions = isPriorEvent
+    ? events.reduce<number[]>(
+      (acc, e, idx) => (isPriorEvent(e) ? [...acc, idx] : acc),
+      [],
+    )
+    : events.map((_, idx) => idx);
+  const evalMediaIndices = isPriorEvent
+    ? participantMediaIndices.filter((idx) => isPriorEvent(events[idx]))
+    : participantMediaIndices;
+  const activeMediaIndices = isPriorEvent
+    ? participantMediaIndices.filter((idx) => !isPriorEvent(events[idx]))
+    : [];
   const lastModelReplyIdx = events.findLastIndex(
     (e) =>
-      e.type === "own_utterance" ||
-      e.type === "own_edit_message" ||
-      e.type === "do_nothing",
+      (!isPriorEvent || isPriorEvent(e)) &&
+      (e.type === "own_utterance" ||
+        e.type === "own_edit_message" ||
+        e.type === "do_nothing"),
+  );
+  const lastSessionStartIdx = findLastSessionStartIdx(
+    events,
+    evalPositions,
+    settledGapMs,
   );
   const seenKeys = new Set<string>();
-  const keptIndices = new Set<number>();
-  [...participantMediaIndices].reverse().forEach((idx) => {
+  const keptIndices = new Set<number>(activeMediaIndices);
+  [...evalMediaIndices].reverse().forEach((idx) => {
     const ev = events[idx];
     if (!isParticipantMediaEvent(ev)) return;
     const isUnreadTrailing = idx > lastModelReplyIdx;
-    const keys = mediaAttachmentDedupeKeys(ev.attachments ?? []);
+    const attachments = ev.attachments ?? [];
+    const isSettledReinspectable = !isUnreadTrailing &&
+      idx < lastSessionStartIdx &&
+      attachments.every(isReinspectableFileAttachment);
+    const keys = mediaAttachmentDedupeKeys(attachments);
     const isSuperseded = !isUnreadTrailing &&
       nonempty(keys) &&
       keys.some((k) => seenKeys.has(k));
     keys.forEach((k) => seenKeys.add(k));
     if (
       isUnreadTrailing ||
-      (!isSuperseded && keptIndices.size < maxRetained)
+      (!isSettledReinspectable &&
+        !isSuperseded &&
+        keptIndices.size - activeMediaIndices.length < maxRetained)
     ) {
       keptIndices.add(idx);
     }
@@ -3420,6 +3556,7 @@ export const projectHistoryToModelContext = async ({
   deferredToolNames,
   generateTLDR,
   activeTurnStartedAt,
+  priorEventIds,
 }: ProjectHistoryOptions): Promise<HistoryEvent[]> => {
   const sanitized = sanitizeWindowBoundary(rawHistory);
   if (empty(sanitized)) return [];
@@ -3450,10 +3587,19 @@ export const projectHistoryToModelContext = async ({
   }
 
   const mediaPruned = pruneOldParticipantMedia(
-    pruneOldToolResultMedia(projectedEvents),
+    pruneOldToolResultMedia(projectedEvents, maxRetainedToolResultMediaEvents, {
+      activeTurnStartedAt,
+      priorEventIds,
+    }),
+    maxRetainedParticipantMediaEvents,
+    { settledGapMs, activeTurnStartedAt, priorEventIds },
   );
 
-  return normalizeHistoryForModel(mediaPruned, deferredToolNames);
+  return normalizeHistoryForModel(
+    mediaPruned,
+    deferredToolNames,
+    activeTurnStartedAt ?? generateTimestamp(),
+  );
 };
 
 // True when the (already-normalized) history contains the system-notification
@@ -4360,7 +4506,8 @@ const estimateBilledHistoryTokensFast = (events: HistoryEvent[]): number =>
     events.map((e) =>
       isNativeModelThought(e)
         ? 0
-        : Math.ceil(eventToPlainTextLocal(e).length / 4)
+        : Math.ceil(eventToPlainTextLocal(e).length / 4) +
+          estimateAttachmentTokens(e)
     ),
   );
 
@@ -4374,20 +4521,31 @@ const estimateWarmPrefixTokens = (
   ) +
   estimateBilledHistoryTokensFast(applyCleanActiveMemoryDirectives(history));
 
+const isWarmThinkingSwitchSuppressed = (
+  prior: ThinkingLevel,
+  requested: ThinkingLevel,
+): boolean =>
+  thinkingLevelRank(requested) < thinkingLevelRank(prior) ||
+  (prior === ThinkingLevel.LOW && requested === ThinkingLevel.MEDIUM);
+
 const resolveCacheAwareThinkingLevel = (
   requested: ThinkingLevel | undefined,
   history: HistoryEvent[],
   promptText: string,
   conversationContext: string | undefined,
   referenceTime = generateTimestamp(),
+  priorEventIds?: ReadonlySet<string>,
 ): ThinkingLevel | undefined => {
-  const prior = activeThinkingLevel(history);
+  const evalHistory = priorEventIds
+    ? history.filter((e) => priorEventIds.has(e.id))
+    : history;
+  const prior = activeThinkingLevel(evalHistory);
   if (!requested) return prior;
   if (
     prior &&
-    thinkingLevelRank(requested) < thinkingLevelRank(prior) &&
-    isWarmPrefixCache(history, referenceTime) &&
-    estimateWarmPrefixTokens(promptText, conversationContext, history) >=
+    isWarmThinkingSwitchSuppressed(prior, requested) &&
+    isWarmPrefixCache(evalHistory, referenceTime) &&
+    estimateWarmPrefixTokens(promptText, conversationContext, evalHistory) >=
       warmCacheMinTokens
   ) {
     return prior;
@@ -4471,6 +4629,7 @@ const emitThinkingLevelEvents = async (
   targetLevel: ThinkingLevel | undefined,
   spec: AgentSpec,
   referenceTime = generateTimestamp(),
+  priorEventIds?: ReadonlySet<string>,
 ): Promise<void> => {
   if (!targetLevel) return;
   const history = await getHistory();
@@ -4480,6 +4639,7 @@ const emitThinkingLevelEvents = async (
     spec.prompt,
     spec.conversationContext,
     referenceTime,
+    priorEventIds,
   );
   if (!effectiveTarget || activeThinkingLevel(history) === effectiveTarget) {
     return;
@@ -4522,6 +4682,8 @@ const runPreModelDecisions = async (
   skills: Skill[],
   onPendingUnlearn?: (skills: Skill[]) => Promise<void> | void,
   referenceTime = generateTimestamp(),
+  onPendingCleanup?: (episodes: PastToolEpisode[]) => Promise<void> | void,
+  priorEventIds?: ReadonlySet<string>,
 ): Promise<void> => {
   const shouldDecide = !isMockModelInjected() || isDecisionModelInjected();
   if (!shouldDecide) return;
@@ -4567,13 +4729,20 @@ const runPreModelDecisions = async (
 
   const [thinkingLevelDecision, skillsAdjustment, cleanupDecisions] =
     await Promise.all([
-      shouldAdjustThinking
+      shouldPersistPrefetchedThinking
+        ? emitThinkingLevelEvents(
+          prefetchedThinking,
+          spec,
+          referenceTime,
+          priorEventIds,
+        ).then(() => undefined)
+        : shouldAdjustThinking
         ? decideThinkingLevelWithDecisionModel(
           spec.prompt,
           history,
           spec.tools,
         )
-        : Promise.resolve(prefetchedThinking),
+        : Promise.resolve(undefined),
       shouldAdjustSkills
         ? decideSkillsWithDecisionModel(
           spec.prompt,
@@ -4592,11 +4761,20 @@ const runPreModelDecisions = async (
     console.log(
       `[decision-model] background thinkingLevel=${thinkingLevelDecision}`,
     );
+    await emitThinkingLevelEvents(
+      thinkingLevelDecision,
+      spec,
+      referenceTime,
+      priorEventIds,
+    );
   }
-  await emitThinkingLevelEvents(thinkingLevelDecision, spec, referenceTime);
   await emitLearnSkillEvents(skillsAdjustment.toLearn);
   await onPendingUnlearn?.(skillsAdjustment.toUnlearn);
-  await emitCleanupEvents(cleanupDecisions);
+  if (onPendingCleanup) {
+    await onPendingCleanup(cleanupDecisions);
+  } else {
+    await emitCleanupEvents(cleanupDecisions);
+  }
 };
 
 export const resolveToolDescription = (
@@ -4771,6 +4949,7 @@ const projectModelContext = (
       ? new Set(spec.deferredToolNames)
       : undefined,
     activeTurnStartedAt,
+    priorEventIds: accessActiveTurnContext()?.priorEventIds,
   });
 
 type ProgressGateState = {
@@ -5115,458 +5294,479 @@ export const runAbstractAgent = (
     ];
     const initialHistory = await getHistory();
     const activeTurnClockAt = generateTimestamp();
+    const initialEventIds = new Set(initialHistory.map((e) => e.id));
     const startedFromDeferredWakeup = isDeferredToolWakeupHistory(
       initialHistory,
     );
     const priorEventIdsForUnlearnGuard = startedFromDeferredWakeup
       ? undefined
-      : new Set(initialHistory.map((e) => e.id));
-    const skillsArr = deduplicateSkills(skills ?? []);
-    const allTools = [
-      ...baseTools,
-      ...(nonempty(skillsArr)
-        ? createSkillTools(skillsArr, baseTools, priorEventIdsForUnlearnGuard)
-        : []),
-    ];
-    let c = 0;
-    let ephemeralHistory: HistoryEvent[] = [];
-    const progressState: ProgressGateState = {
-      stopAdviceCount: 0,
-      timeBudgetWarned: false,
-      iterationBudgetWarned: false,
-      turnStartedAt: Date.now(),
-    };
-    const retryCounts = {
-      emojiFlood: 0,
-      repetitionFlood: 0,
-      truncation: 0,
-      doNothing: 0,
-      unbackedAction: 0,
-      disabledToolCall: 0,
-      terminalTool: 0,
-    };
-    let pendingToUnlearn: Skill[] = [];
-    let hasTriggeredPreModelDecisions = false;
-    let turnEnded = false;
-    const trimmedTurnContext = spec.turnContext?.trim();
-    const lastInitialEvent = initialHistory[initialHistory.length - 1];
-    const turnContextAnchorId = lastInitialEvent?.id;
-    const turnContextEvent: HistoryEvent | undefined = trimmedTurnContext
-      ? {
-        ...ownThoughtTurn(trimmedTurnContext),
-        id: ephemeralTurnContextId,
-        timestamp: lastInitialEvent?.timestamp ?? activeTurnClockAt,
-      }
-      : undefined;
-    const emittedUtteranceKeys = new Set<string>();
-    const deferredToolNamesSet = spec.deferredToolNames
-      ? new Set(spec.deferredToolNames)
-      : undefined;
-    const midRunCompactionState: MidRunCompactionState = {
-      lastCompactedTokens: 0,
-    };
-    const triggerBackgroundDecisions = () => {
-      if (hasTriggeredPreModelDecisions) return;
-      hasTriggeredPreModelDecisions = true;
-      const decisionPromise = runPreModelDecisions(
-        spec,
-        skillsArr,
-        async (unlearnList) => {
-          if (!turnEnded) {
-            pendingToUnlearn = unlearnList;
-          } else {
-            await emitPendingUnlearnEvents(unlearnList, activeTurnClockAt);
-          }
-        },
-        activeTurnClockAt,
-      )
-        .catch((err) =>
-          console.warn("[pre-model-decisions] background decision failed:", err)
+      : initialEventIds;
+    return activeTurnContext.inject(() => ({
+      startedAt: activeTurnClockAt,
+      priorEventIds: initialEventIds,
+    }))(async () => {
+      const skillsArr = deduplicateSkills(skills ?? []);
+      const allTools = [
+        ...baseTools,
+        ...(nonempty(skillsArr)
+          ? createSkillTools(skillsArr, baseTools, priorEventIdsForUnlearnGuard)
+          : []),
+      ];
+      let c = 0;
+      let ephemeralHistory: HistoryEvent[] = [];
+      const progressState: ProgressGateState = {
+        stopAdviceCount: 0,
+        timeBudgetWarned: false,
+        iterationBudgetWarned: false,
+        turnStartedAt: Date.now(),
+      };
+      const retryCounts = {
+        emojiFlood: 0,
+        repetitionFlood: 0,
+        truncation: 0,
+        doNothing: 0,
+        unbackedAction: 0,
+        disabledToolCall: 0,
+        terminalTool: 0,
+      };
+      let pendingToUnlearn: Skill[] = [];
+      let pendingCleanup: PastToolEpisode[] = [];
+      let hasTriggeredPreModelDecisions = false;
+      let turnEnded = false;
+      const finishTurn = async () => {
+        turnEnded = true;
+        const toUnlearn = pendingToUnlearn;
+        pendingToUnlearn = [];
+        const toCleanup = pendingCleanup;
+        pendingCleanup = [];
+        await emitPendingUnlearnEvents(toUnlearn, activeTurnClockAt);
+        await emitCleanupEvents(toCleanup);
+        if (!startedFromDeferredWakeup) {
+          await emitIdleSkillUnlearnEvents(skillsArr);
+        }
+        scheduleHistoryCompaction(spec, await getHistory());
+      };
+      const trimmedTurnContext = spec.turnContext?.trim();
+      const lastInitialEvent = initialHistory[initialHistory.length - 1];
+      const turnContextAnchorId = lastInitialEvent?.id;
+      const turnContextEvent: HistoryEvent | undefined = trimmedTurnContext
+        ? {
+          ...ownThoughtTurn(trimmedTurnContext),
+          id: ephemeralTurnContextId,
+          timestamp: lastInitialEvent?.timestamp ?? activeTurnClockAt,
+        }
+        : undefined;
+      const emittedUtteranceKeys = new Set<string>();
+      const deferredToolNamesSet = spec.deferredToolNames
+        ? new Set(spec.deferredToolNames)
+        : undefined;
+      const midRunCompactionState: MidRunCompactionState = {
+        lastCompactedTokens: 0,
+      };
+      const triggerBackgroundDecisions = () => {
+        if (hasTriggeredPreModelDecisions) return;
+        hasTriggeredPreModelDecisions = true;
+        const decisionPromise = runPreModelDecisions(
+          spec,
+          skillsArr,
+          async (unlearnList) => {
+            if (!turnEnded) {
+              pendingToUnlearn = unlearnList;
+            } else {
+              await emitPendingUnlearnEvents(unlearnList, activeTurnClockAt);
+            }
+          },
+          activeTurnClockAt,
+          async (cleanupList) => {
+            if (!turnEnded) {
+              pendingCleanup = cleanupList;
+            } else {
+              await emitCleanupEvents(cleanupList);
+            }
+          },
+          initialEventIds,
         )
-        .finally(() => {
-          inFlightPreModelDecisions.delete(decisionPromise);
-        });
-      inFlightPreModelDecisions.add(decisionPromise);
-    };
+          .catch((err) =>
+            console.warn(
+              "[pre-model-decisions] background decision failed:",
+              err,
+            )
+          )
+          .finally(() => {
+            inFlightPreModelDecisions.delete(decisionPromise);
+          });
+        inFlightPreModelDecisions.add(decisionPromise);
+      };
 
-    while (true) {
-      if (accessRunAbortSignal()?.aborted || await shouldAbort()) return;
-      c++;
-      if (c > 200) {
-        throw new Error("Agent turn limit safety threshold (200) exceeded.");
-      }
-      if (c === 1) {
-        triggerBackgroundDecisions();
-      }
-      const history = await getHistory();
-      spec.onModelInputHistory?.([...history]);
-      const historyWithTurnContext = insertTurnContextEvent(
-        history,
-        turnContextEvent,
-        turnContextAnchorId,
-      );
-      let normalizedHistory = await projectModelContext(
-        spec,
-        [...historyWithTurnContext, ...ephemeralHistory],
-        scratchPad,
-        activeTurnClockAt,
-      );
-
-      const progress = await maybeRunProgressCheck(
-        spec,
-        c,
-        progressState,
-        normalizedHistory,
-      );
-      if (progress.kind === "force-stop") {
-        if (
-          !spec.suppressForcedStopUtterance &&
-          hasUnansweredUserMessage(normalizedHistory)
-        ) {
-          await outputEvent(ownUtteranceTurn(forcedStopUtterance));
+      while (true) {
+        if (accessRunAbortSignal()?.aborted || await shouldAbort()) return;
+        c++;
+        if (c > 200) {
+          throw new Error("Agent turn limit safety threshold (200) exceeded.");
         }
-        if (!spec.skipCompactionOnForcedStop) {
-          scheduleHistoryCompaction(spec, await getHistory());
+        if (c === 1) {
+          triggerBackgroundDecisions();
         }
-        return;
-      }
-      progressState.stopAdviceCount = progress.stopAdviceCount;
-      progressState.timeBudgetWarned = progress.timeBudgetWarned;
-      progressState.iterationBudgetWarned = progress.iterationBudgetWarned;
-      if (progress.injectedThought) {
-        await outputEvent(progress.injectedThought);
-        ephemeralHistory = [...ephemeralHistory, progress.injectedThought];
-        normalizedHistory = await projectModelContext(
+        const history = await getHistory();
+        spec.onModelInputHistory?.([...history]);
+        const historyWithTurnContext = insertTurnContextEvent(
+          history,
+          turnContextEvent,
+          turnContextAnchorId,
+        );
+        let normalizedHistory = await projectModelContext(
           spec,
           [...historyWithTurnContext, ...ephemeralHistory],
           scratchPad,
           activeTurnClockAt,
         );
-      }
 
-      console.log(
-        `[agent-iter] iter=${c} histLen=${history.length} ephLen=${ephemeralHistory.length} normLen=${normalizedHistory.length}`,
-      );
-      await reportHistoryForDebug(normalizedHistory);
-      const modelResponsePromise = timeit(reportTimeElapsedMs, callModel)(
-        normalizedHistory,
-      );
-      Promise.resolve()
-        .then(() => Promise.resolve())
-        .then(() =>
-          maybeScheduleEmergencyMidRunCompaction(
+        const progress = await maybeRunProgressCheck(
+          spec,
+          c,
+          progressState,
+          normalizedHistory,
+        );
+        if (progress.kind === "force-stop") {
+          if (
+            !spec.suppressForcedStopUtterance &&
+            hasUnansweredUserMessage(normalizedHistory)
+          ) {
+            await outputEvent(ownUtteranceTurn(forcedStopUtterance));
+          }
+          if (!spec.skipCompactionOnForcedStop) {
+            scheduleHistoryCompaction(spec, await getHistory());
+          }
+          return;
+        }
+        progressState.stopAdviceCount = progress.stopAdviceCount;
+        progressState.timeBudgetWarned = progress.timeBudgetWarned;
+        progressState.iterationBudgetWarned = progress.iterationBudgetWarned;
+        if (progress.injectedThought) {
+          await outputEvent(progress.injectedThought);
+          ephemeralHistory = [...ephemeralHistory, progress.injectedThought];
+          normalizedHistory = await projectModelContext(
             spec,
-            history,
-            normalizedHistory,
-            midRunCompactionState,
-          )
-        );
-      const racedModelResponse = await raceWithAbortSignal(
-        modelResponsePromise,
-        accessRunAbortSignal(),
-      ).catch((err): AbortRaceOutcome<HistoryEvent[]> => {
-        if (isRunAbortedError(err)) return { aborted: true };
-        throw err;
-      });
-      if (racedModelResponse.aborted || await shouldAbort()) return;
-      const rawModelResponse = racedModelResponse.value;
-
-      // Ordered post-response gates: each blocked response retries the model
-      // call with a correctional thought (or aborts on persistent flooding).
-      if (hasEmojiFlood(rawModelResponse)) {
-        retryCounts.emojiFlood++;
-        console.warn(
-          `[emoji-flood] detected emoji flood in model response (attempt ${retryCounts.emojiFlood}/${maxEmojiFloodRetries})`,
-        );
-        if (retryCounts.emojiFlood >= maxEmojiFloodRetries) {
-          throw new Error("model keeps producing emoji flood responses");
+            [...historyWithTurnContext, ...ephemeralHistory],
+            scratchPad,
+            activeTurnClockAt,
+          );
         }
-        continue;
-      }
-      if (hasRepetitionFlood(rawModelResponse)) {
-        retryCounts.repetitionFlood++;
-        console.warn(
-          `[repetition-flood] detected repetition flood in model response (attempt ${retryCounts.repetitionFlood}/${maxRepetitionFloodRetries})`,
+
+        console.log(
+          `[agent-iter] iter=${c} histLen=${history.length} ephLen=${ephemeralHistory.length} normLen=${normalizedHistory.length}`,
         );
-        if (retryCounts.repetitionFlood >= maxRepetitionFloodRetries) {
-          throw new Error("model keeps producing repetition flood responses");
+        await reportHistoryForDebug(normalizedHistory);
+        const modelResponsePromise = timeit(reportTimeElapsedMs, callModel)(
+          normalizedHistory,
+        );
+        Promise.resolve()
+          .then(() => Promise.resolve())
+          .then(() =>
+            maybeScheduleEmergencyMidRunCompaction(
+              spec,
+              history,
+              normalizedHistory,
+              midRunCompactionState,
+            )
+          );
+        const racedModelResponse = await raceWithAbortSignal(
+          modelResponsePromise,
+          accessRunAbortSignal(),
+        ).catch((err): AbortRaceOutcome<HistoryEvent[]> => {
+          if (isRunAbortedError(err)) return { aborted: true };
+          throw err;
+        });
+        if (racedModelResponse.aborted || await shouldAbort()) return;
+        const rawModelResponse = racedModelResponse.value;
+
+        // Ordered post-response gates: each blocked response retries the model
+        // call with a correctional thought (or aborts on persistent flooding).
+        if (hasEmojiFlood(rawModelResponse)) {
+          retryCounts.emojiFlood++;
+          console.warn(
+            `[emoji-flood] detected emoji flood in model response (attempt ${retryCounts.emojiFlood}/${maxEmojiFloodRetries})`,
+          );
+          if (retryCounts.emojiFlood >= maxEmojiFloodRetries) {
+            throw new Error("model keeps producing emoji flood responses");
+          }
+          continue;
         }
-        continue;
-      }
-      const truncated = findTruncatedUtterance(rawModelResponse);
-      if (truncated && retryCounts.truncation < maxTruncationRetries) {
-        retryCounts.truncation++;
-        console.warn(
-          `[max-tokens] model response truncated (attempt ${retryCounts.truncation}/${maxTruncationRetries}); retrying with correctional thought`,
-        );
-        ephemeralHistory = [
-          ...ephemeralHistory,
-          ownThoughtTurn(truncationCorrectionText(truncated.text)),
-        ];
-        continue;
-      }
+        if (hasRepetitionFlood(rawModelResponse)) {
+          retryCounts.repetitionFlood++;
+          console.warn(
+            `[repetition-flood] detected repetition flood in model response (attempt ${retryCounts.repetitionFlood}/${maxRepetitionFloodRetries})`,
+          );
+          if (retryCounts.repetitionFlood >= maxRepetitionFloodRetries) {
+            throw new Error("model keeps producing repetition flood responses");
+          }
+          continue;
+        }
+        const truncated = findTruncatedUtterance(rawModelResponse);
+        if (truncated && retryCounts.truncation < maxTruncationRetries) {
+          retryCounts.truncation++;
+          console.warn(
+            `[max-tokens] model response truncated (attempt ${retryCounts.truncation}/${maxTruncationRetries}); retrying with correctional thought`,
+          );
+          ephemeralHistory = [
+            ...ephemeralHistory,
+            ownThoughtTurn(truncationCorrectionText(truncated.text)),
+          ];
+          continue;
+        }
 
-      const modelResponse = stripTruncatedFlag(rawModelResponse);
-      const { emit, internal } = sanitizeModelOutput(
-        normalizedHistory,
-        modelResponse,
-      );
-      const emitWithDescriptions = withResolvedToolDescriptions(
-        allTools,
-        skillsArr,
-        emit,
-      );
-
-      const explicitNoResponse = isExplicitNoResponseOutput(modelResponse);
-      const allowExplicitSilence = explicitNoResponse &&
-        !historyHasPendingDeferredUserWaitingNudge(normalizedHistory);
-      const hasUnackedUser = hasUnacknowledgedUserMessage(normalizedHistory);
-      const needsUserReply = !allowExplicitSilence && hasUnackedUser;
-      const needsToolFollowup = !needsUserReply &&
-        (!explicitNoResponse || hasUnackedUser) &&
-        hasUnaddressedToolResult(history, normalizedHistory);
-      if (
-        emitWithDescriptions.some((e) => e.type === "do_nothing") &&
-        (needsUserReply || needsToolFollowup) &&
-        retryCounts.doNothing < maxDoNothingRetries
-      ) {
-        retryCounts.doNothing++;
-        console.warn(
-          needsUserReply
-            ? `[unanswered-user-gate] model chose do_nothing with unanswered user message (attempt ${retryCounts.doNothing}/${maxDoNothingRetries}); retrying with correctional thought`
-            : `[unanswered-tool-gate] model chose do_nothing after unaddressed tool_result (attempt ${retryCounts.doNothing}/${maxDoNothingRetries}); retrying with correctional thought`,
-        );
-        ephemeralHistory = [
-          ...ephemeralHistory,
-          ownThoughtTurn(
-            needsUserReply
-              ? unansweredUserCorrectionText
-              : unaddressedToolResultCorrectionText,
-          ),
-        ];
-        continue;
-      }
-
-      if (
-        shouldAuditUnbackedAction({
-          modelResponse,
-          emitEvents: emitWithDescriptions,
-          tools: allTools,
-          skills: skillsArr,
-          retryCount: retryCounts.unbackedAction,
-          executedToolNames: currentRequestExecutedWorkflowToolNames(history),
-          mockModelInjected: isMockModelInjected(),
-        }) &&
-        await auditUnbackedAction(
+        const modelResponse = stripTruncatedFlag(rawModelResponse);
+        const { emit, internal } = sanitizeModelOutput(
           normalizedHistory,
           modelResponse,
-          emitWithDescriptions,
+        );
+        const emitWithDescriptions = withResolvedToolDescriptions(
           allTools,
           skillsArr,
-        )
-      ) {
-        retryCounts.unbackedAction++;
-        console.warn(
-          `[unbacked-action-gate] model promised/intended tool action with 0 tool_calls (attempt ${retryCounts.unbackedAction}/${maxUnbackedActionRetries}); retrying with correctional thought`,
+          emit,
         );
-        ephemeralHistory = [
-          ...ephemeralHistory,
-          ownThoughtTurn(unbackedActionCorrectionText),
-        ];
-        continue;
-      }
 
-      const latestHistoryBeforeEmit = await getHistory();
-      const activeBeforeModelCall = activeSkillNames(history, skillsArr);
-      const emitWithoutDupUnlearns = filterRedundantUnlearnSkillCalls(
-        emitWithDescriptions,
-        skillsArr,
-      );
-      const { filtered: deduplicatedEmit, droppedSkills } =
-        filterRedundantLearnSkillCalls(
-          activeSkillNames(latestHistoryBeforeEmit, skillsArr),
-          emitWithoutDupUnlearns,
-        );
-      if (
-        nonempty(droppedSkills) &&
-        !deduplicatedEmit.some((ev) =>
-          ev.type !== "own_thought" && ev.type !== "do_nothing"
-        )
-      ) {
-        const wasAlreadyActiveBeforeCall = droppedSkills.every((s) =>
-          activeBeforeModelCall.has(s)
-        );
-        ephemeralHistory = [
-          ...ephemeralHistory,
-          ...internal,
-          ...(wasAlreadyActiveBeforeCall
-            ? [ownThoughtTurn(redundantLearnCorrectionText(droppedSkills))]
-            : []),
-        ];
-        continue;
-      }
-
-      const emitWithUniqueIds = disambiguateNewToolCalls(
-        latestHistoryBeforeEmit,
-        deduplicatedEmit,
-      );
-      const emitWithoutDupUtterances = filterDuplicateRunUtterances(
-        emittedUtteranceKeys,
-        emitWithUniqueIds,
-      );
-      const suppressedDuplicateUtterance =
-        emitWithoutDupUtterances.length < emitWithUniqueIds.length;
-      if (
-        suppressedDuplicateUtterance &&
-        !emitWithoutDupUtterances.some((ev) =>
-          ev.type === "tool_call" || ev.type === "own_utterance"
-        )
-      ) {
-        if (nonempty(emitWithoutDupUtterances)) {
-          await emitOutputEvents(emitWithoutDupUtterances);
-        }
-        turnEnded = true;
-        const toEmit = pendingToUnlearn;
-        pendingToUnlearn = [];
-        await emitPendingUnlearnEvents(toEmit, activeTurnClockAt);
-        if (!startedFromDeferredWakeup) {
-          await emitIdleSkillUnlearnEvents(skillsArr);
-        }
-        scheduleHistoryCompaction(spec, await getHistory());
-        return;
-      }
-
-      const toolsDisabledForIter = Boolean(spec.disableTools) ||
-        isBudgetWrapUpActive(normalizedHistory);
-      const { events: emitReady, strippedCount: strippedDisabledTools } =
-        stripDisabledToolCalls(toolsDisabledForIter, emitWithoutDupUtterances);
-      if (strippedDisabledTools > 0) {
-        console.warn(
-          `[tools-disabled-gate] stripped ${strippedDisabledTools} tool_call(s) emitted while tools are disabled`,
-        );
-        if (!emitReady.some((ev) => ev.type === "own_utterance")) {
-          if (
-            progressState.timeBudgetWarned ||
-            progressState.iterationBudgetWarned
-          ) {
-            continue;
-          }
-          if (retryCounts.disabledToolCall < maxDisabledToolCallRetries) {
-            retryCounts.disabledToolCall++;
-            ephemeralHistory = [
-              ...ephemeralHistory,
-              ownThoughtTurn(toolsDisabledSystemInstruction.trim()),
-            ];
-            continue;
-          }
-          scheduleHistoryCompaction(spec, await getHistory());
-          return;
-        }
-      }
-
-      if (
-        spec.requiredTerminalTool &&
-        !toolsDisabledForIter &&
-        !hasPendingDeferredToolResult(normalizedHistory) &&
-        !emitReady.some((ev) => ev.type === "tool_call") &&
-        emitReady.some((ev) =>
-          ev.type === "own_utterance" || ev.type === "do_nothing"
-        ) &&
-        !modelResponse.some(isSafetyBlockUtterance) &&
-        retryCounts.terminalTool < maxTerminalToolRetries &&
-        (spec.requiredTerminalTool.shouldEnforce
-          ? await spec.requiredTerminalTool.shouldEnforce()
-          : true)
-      ) {
-        retryCounts.terminalTool++;
-        console.warn(
-          `[terminal-tool-gate] model ended step without calling "${spec.requiredTerminalTool.name}" or any tool (attempt ${retryCounts.terminalTool}/${maxTerminalToolRetries}); retrying with correctional thought`,
-        );
-        ephemeralHistory = [
-          ...ephemeralHistory,
-          ownThoughtTurn(
-            missingTerminalToolCorrectionText(spec.requiredTerminalTool.name),
-          ),
-        ];
-        continue;
-      }
-
-      // Process what needs to be emitted
-      if (emitReady.length > 0) {
-        const holdUtterances = shouldHoldUtterancesForDeferredTools(
-          emitReady,
-          deferredToolNamesSet,
-        );
-        const {
-          events: readyForEmit,
-          demotedUtterances: demotedCommentaryUtterances,
-        } = demoteCommentaryBeforeToolCalls(emitReady, holdUtterances);
-        const heldUtterances = holdUtterances
-          ? readyForEmit.filter((e) => e.type === "own_utterance")
-          : [];
-        const immediateEvents = holdUtterances
-          ? readyForEmit.filter((e) => e.type !== "own_utterance")
-          : readyForEmit;
-
-        await emitOutputEvents(immediateEvents);
-        recordEmittedUtteranceKeys(emittedUtteranceKeys, immediateEvents);
-
-        const { hadDeferred, allToolsTerminal } = await executeFunctionCalls(
-          allTools,
-          undefined,
-          skillsArr,
-          scratchPad,
-        )(readyForEmit);
-        if (hadDeferred) {
-          const deferredUtterances = nonempty(heldUtterances)
-            ? heldUtterances
-            : !immediateEvents.some((e) => e.type === "own_utterance")
-            ? demotedCommentaryUtterances.map((e) => ({
-              ...e,
-              id: generateId(),
-            }))
-            : [];
-          if (nonempty(deferredUtterances)) {
-            await emitOutputEvents(deferredUtterances);
-            recordEmittedUtteranceKeys(
-              emittedUtteranceKeys,
-              deferredUtterances,
-            );
-          }
-          scheduleHistoryCompaction(spec, await getHistory());
-          return;
-        }
-
-        // We actually yielded things to the outside world, reset ephemeral history
-        ephemeralHistory = [];
-        retryCounts.doNothing = 0;
-
-        const updatedHistory = await getHistory();
-        const hasToolCalls = readyForEmit.some((ev: HistoryEvent) =>
-          ev.type === "tool_call"
-        );
+        const explicitNoResponse = isExplicitNoResponseOutput(modelResponse);
+        const allowExplicitSilence = explicitNoResponse &&
+          !historyHasPendingDeferredUserWaitingNudge(normalizedHistory);
+        const hasUnackedUser = hasUnacknowledgedUserMessage(normalizedHistory);
+        const needsUserReply = !allowExplicitSilence && hasUnackedUser;
+        const needsToolFollowup = !needsUserReply &&
+          (!explicitNoResponse || hasUnackedUser) &&
+          hasUnaddressedToolResult(history, normalizedHistory);
         if (
-          (!hasToolCalls ||
-            (allToolsTerminal && !hasUnansweredUserMessage(updatedHistory))) &&
-          nonempty(updatedHistory) &&
-          last(updatedHistory).isOwn &&
-          !readyForEmit.every((ev: HistoryEvent) => ev.type === "own_thought")
+          emitWithDescriptions.some((e) => e.type === "do_nothing") &&
+          (needsUserReply || needsToolFollowup) &&
+          retryCounts.doNothing < maxDoNothingRetries
         ) {
-          turnEnded = true;
-          const toEmit = pendingToUnlearn;
-          pendingToUnlearn = [];
-          await emitPendingUnlearnEvents(toEmit, activeTurnClockAt);
-          if (!startedFromDeferredWakeup) {
-            await emitIdleSkillUnlearnEvents(skillsArr);
+          retryCounts.doNothing++;
+          console.warn(
+            needsUserReply
+              ? `[unanswered-user-gate] model chose do_nothing with unanswered user message (attempt ${retryCounts.doNothing}/${maxDoNothingRetries}); retrying with correctional thought`
+              : `[unanswered-tool-gate] model chose do_nothing after unaddressed tool_result (attempt ${retryCounts.doNothing}/${maxDoNothingRetries}); retrying with correctional thought`,
+          );
+          ephemeralHistory = [
+            ...ephemeralHistory,
+            ownThoughtTurn(
+              needsUserReply
+                ? unansweredUserCorrectionText
+                : unaddressedToolResultCorrectionText,
+            ),
+          ];
+          continue;
+        }
+
+        if (
+          shouldAuditUnbackedAction({
+            modelResponse,
+            emitEvents: emitWithDescriptions,
+            tools: allTools,
+            skills: skillsArr,
+            retryCount: retryCounts.unbackedAction,
+            executedToolNames: currentRequestExecutedWorkflowToolNames(history),
+            mockModelInjected: isMockModelInjected(),
+          }) &&
+          await auditUnbackedAction(
+            normalizedHistory,
+            modelResponse,
+            emitWithDescriptions,
+            allTools,
+            skillsArr,
+          )
+        ) {
+          retryCounts.unbackedAction++;
+          console.warn(
+            `[unbacked-action-gate] model promised/intended tool action with 0 tool_calls (attempt ${retryCounts.unbackedAction}/${maxUnbackedActionRetries}); retrying with correctional thought`,
+          );
+          ephemeralHistory = [
+            ...ephemeralHistory,
+            ownThoughtTurn(unbackedActionCorrectionText),
+          ];
+          continue;
+        }
+
+        const latestHistoryBeforeEmit = await getHistory();
+        const activeBeforeModelCall = activeSkillNames(history, skillsArr);
+        const emitWithoutDupUnlearns = filterRedundantUnlearnSkillCalls(
+          emitWithDescriptions,
+          skillsArr,
+        );
+        const { filtered: deduplicatedEmit, droppedSkills } =
+          filterRedundantLearnSkillCalls(
+            activeSkillNames(latestHistoryBeforeEmit, skillsArr),
+            emitWithoutDupUnlearns,
+          );
+        if (
+          nonempty(droppedSkills) &&
+          !deduplicatedEmit.some((ev) =>
+            ev.type !== "own_thought" && ev.type !== "do_nothing"
+          )
+        ) {
+          const wasAlreadyActiveBeforeCall = droppedSkills.every((s) =>
+            activeBeforeModelCall.has(s)
+          );
+          ephemeralHistory = [
+            ...ephemeralHistory,
+            ...internal,
+            ...(wasAlreadyActiveBeforeCall
+              ? [ownThoughtTurn(redundantLearnCorrectionText(droppedSkills))]
+              : []),
+          ];
+          continue;
+        }
+
+        const emitWithUniqueIds = disambiguateNewToolCalls(
+          latestHistoryBeforeEmit,
+          deduplicatedEmit,
+        );
+        const emitWithoutDupUtterances = filterDuplicateRunUtterances(
+          emittedUtteranceKeys,
+          emitWithUniqueIds,
+        );
+        const suppressedDuplicateUtterance =
+          emitWithoutDupUtterances.length < emitWithUniqueIds.length;
+        if (
+          suppressedDuplicateUtterance &&
+          !emitWithoutDupUtterances.some((ev) =>
+            ev.type === "tool_call" || ev.type === "own_utterance"
+          )
+        ) {
+          if (nonempty(emitWithoutDupUtterances)) {
+            await emitOutputEvents(emitWithoutDupUtterances);
           }
-          scheduleHistoryCompaction(spec, await getHistory());
+          await finishTurn();
           return;
         }
-      } else {
-        // Nothing was emitted to the outside world, accumulate the internal state (e.g., thoughts)
-        ephemeralHistory = [...ephemeralHistory, ...internal];
+
+        const toolsDisabledForIter = Boolean(spec.disableTools) ||
+          isBudgetWrapUpActive(normalizedHistory);
+        const { events: emitReady, strippedCount: strippedDisabledTools } =
+          stripDisabledToolCalls(
+            toolsDisabledForIter,
+            emitWithoutDupUtterances,
+          );
+        if (strippedDisabledTools > 0) {
+          console.warn(
+            `[tools-disabled-gate] stripped ${strippedDisabledTools} tool_call(s) emitted while tools are disabled`,
+          );
+          if (!emitReady.some((ev) => ev.type === "own_utterance")) {
+            if (
+              progressState.timeBudgetWarned ||
+              progressState.iterationBudgetWarned
+            ) {
+              continue;
+            }
+            if (retryCounts.disabledToolCall < maxDisabledToolCallRetries) {
+              retryCounts.disabledToolCall++;
+              ephemeralHistory = [
+                ...ephemeralHistory,
+                ownThoughtTurn(toolsDisabledSystemInstruction.trim()),
+              ];
+              continue;
+            }
+            scheduleHistoryCompaction(spec, await getHistory());
+            return;
+          }
+        }
+
+        if (
+          spec.requiredTerminalTool &&
+          !toolsDisabledForIter &&
+          !hasPendingDeferredToolResult(normalizedHistory) &&
+          !emitReady.some((ev) => ev.type === "tool_call") &&
+          emitReady.some((ev) =>
+            ev.type === "own_utterance" || ev.type === "do_nothing"
+          ) &&
+          !modelResponse.some(isSafetyBlockUtterance) &&
+          retryCounts.terminalTool < maxTerminalToolRetries &&
+          (spec.requiredTerminalTool.shouldEnforce
+            ? await spec.requiredTerminalTool.shouldEnforce()
+            : true)
+        ) {
+          retryCounts.terminalTool++;
+          console.warn(
+            `[terminal-tool-gate] model ended step without calling "${spec.requiredTerminalTool.name}" or any tool (attempt ${retryCounts.terminalTool}/${maxTerminalToolRetries}); retrying with correctional thought`,
+          );
+          ephemeralHistory = [
+            ...ephemeralHistory,
+            ownThoughtTurn(
+              missingTerminalToolCorrectionText(spec.requiredTerminalTool.name),
+            ),
+          ];
+          continue;
+        }
+
+        // Process what needs to be emitted
+        if (emitReady.length > 0) {
+          const holdUtterances = shouldHoldUtterancesForDeferredTools(
+            emitReady,
+            deferredToolNamesSet,
+          );
+          const {
+            events: readyForEmit,
+            demotedUtterances: demotedCommentaryUtterances,
+          } = demoteCommentaryBeforeToolCalls(emitReady, holdUtterances);
+          const heldUtterances = holdUtterances
+            ? readyForEmit.filter((e) => e.type === "own_utterance")
+            : [];
+          const immediateEvents = holdUtterances
+            ? readyForEmit.filter((e) => e.type !== "own_utterance")
+            : readyForEmit;
+
+          await emitOutputEvents(immediateEvents);
+          recordEmittedUtteranceKeys(emittedUtteranceKeys, immediateEvents);
+
+          const { hadDeferred, allToolsTerminal } = await executeFunctionCalls(
+            allTools,
+            undefined,
+            skillsArr,
+            scratchPad,
+          )(readyForEmit);
+          if (hadDeferred) {
+            const deferredUtterances = nonempty(heldUtterances)
+              ? heldUtterances
+              : !immediateEvents.some((e) => e.type === "own_utterance")
+              ? demotedCommentaryUtterances.map((e) => ({
+                ...e,
+                id: generateId(),
+              }))
+              : [];
+            if (nonempty(deferredUtterances)) {
+              await emitOutputEvents(deferredUtterances);
+              recordEmittedUtteranceKeys(
+                emittedUtteranceKeys,
+                deferredUtterances,
+              );
+            }
+            scheduleHistoryCompaction(spec, await getHistory());
+            return;
+          }
+
+          // We actually yielded things to the outside world, reset ephemeral history
+          ephemeralHistory = [];
+          retryCounts.doNothing = 0;
+
+          const updatedHistory = await getHistory();
+          const hasToolCalls = readyForEmit.some((ev: HistoryEvent) =>
+            ev.type === "tool_call"
+          );
+          if (
+            (!hasToolCalls ||
+              (allToolsTerminal &&
+                !hasUnansweredUserMessage(updatedHistory))) &&
+            nonempty(updatedHistory) &&
+            last(updatedHistory).isOwn &&
+            !readyForEmit.every((ev: HistoryEvent) => ev.type === "own_thought")
+          ) {
+            await finishTurn();
+            return;
+          }
+        } else {
+          // Nothing was emitted to the outside world, accumulate the internal state (e.g., thoughts)
+          ephemeralHistory = [...ephemeralHistory, ...internal];
+        }
       }
-    }
+    })();
   })();
 
 const midRunEmergencyCompactionMultiplier = 4;
@@ -5759,15 +5959,25 @@ const isMultimodalMediaMimeType = (mimeType: string): boolean => {
     normalized === "application/pdf";
 };
 
+const estimateSingleAttachmentTokens = (att: MediaAttachment): number => {
+  const normalized = att.mimeType.trim().toLowerCase();
+  if (normalized === "application/pdf") return estimatedPdfAttachmentTokens;
+  return isMultimodalMediaMimeType(normalized)
+    ? estimatedMediaAttachmentTokens
+    : 0;
+};
+
 const estimateAttachmentTokens = (e: HistoryEvent): number => {
   if (!("attachments" in e) || empty(e.attachments ?? [])) return 0;
-  const counted = (e.attachments ?? []).filter((att) =>
-    (e.type !== "tool_result" ||
-      att.kind === "inline" ||
-      Boolean(att.renderInline)) &&
-    isMultimodalMediaMimeType(att.mimeType)
+  return sum(
+    (e.attachments ?? [])
+      .filter((att) =>
+        e.type !== "tool_result" ||
+        att.kind === "inline" ||
+        Boolean(att.renderInline)
+      )
+      .map(estimateSingleAttachmentTokens),
   );
-  return counted.length * estimatedMediaAttachmentTokens;
 };
 
 export const estimateTokensLocal = (e: HistoryEvent): number => {
@@ -6179,6 +6389,8 @@ const computeSpecForTurn = <T extends AgentInputs>(
       history,
       staticPrompt + activeSkillsPrompt,
       spec.conversationContext,
+      accessActiveTurnContext()?.startedAt ?? generateTimestamp(),
+      accessActiveTurnContext()?.priorEventIds,
     ),
     ...(disableTools ? { disableTools: true } : {}),
   };

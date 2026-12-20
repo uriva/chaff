@@ -4,10 +4,12 @@ import { runAgent } from "../mod.ts";
 import { agentDeps } from "../test_helpers.ts";
 import {
   estimatedMediaAttachmentTokens,
+  estimatedPdfAttachmentTokens,
   estimateEventTokenUpperBound,
   estimateTokensLocal,
   type HistoryEvent,
   injectCallModel,
+  maxActiveTurnToolResultMediaEvents,
   maxRetainedParticipantMediaEvents,
   maxRetainedToolResultMediaEvents,
   omittedParticipantMediaNoticePrefix,
@@ -152,9 +154,9 @@ Deno.test("projectHistoryToModelContext drops superseded duplicate tool_result i
   );
 });
 
-Deno.test("runAgent bounds accumulated tool_result images passed to callModel across iterations", async () => {
+Deno.test("runAgent keeps active-turn tool_result images intact up to safety cap, then prunes prior turn on next turn", async () => {
   const history: HistoryEvent[] = [
-    participantUtteranceTurn({ name: "user", text: "inspect 5 images" }),
+    participantUtteranceTurn({ name: "user", text: "inspect 12 images" }),
   ];
   const readImageTool = tool({
     name: "read_image",
@@ -167,6 +169,7 @@ Deno.test("runAgent bounds accumulated tool_result images passed to callModel ac
       }),
   });
   const observedImageCounts: number[] = [];
+  const observedVisibility: boolean[] = [];
   let iter = 0;
 
   await injectCallModel((events) => {
@@ -175,7 +178,7 @@ Deno.test("runAgent bounds accumulated tool_result images passed to callModel ac
       e.type === "tool_result" && (e.attachments ?? []).length > 0
     ).length;
     observedImageCounts.push(toolImages);
-    if (iter <= 5) {
+    if (iter <= 12) {
       return Promise.resolve([
         toolUseTurnWithMetadata(
           {
@@ -191,7 +194,144 @@ Deno.test("runAgent bounds accumulated tool_result images passed to callModel ac
         ),
       ]);
     }
-    return Promise.resolve([ownUtteranceTurn("All 5 images checked.")]);
+    return Promise.resolve([ownUtteranceTurn("All 12 images checked.")]);
+  })(async () => {
+    const checkVisibilityTool = tool({
+      name: "check_vis",
+      description: "Check visibility.",
+      parameters: z.object({ url: z.string() }),
+      handler: async ({ url }) => {
+        observedVisibility.push(
+          await isMediaUrlAlreadyVisibleInHistory(history, url),
+        );
+        return "checked";
+      },
+    });
+    await agentDeps(history)(runAgent)({
+      maxIterations: 20,
+      tools: [readImageTool, checkVisibilityTool],
+      prompt: "You are a helpful assistant.",
+      timezoneIANA: "UTC",
+    });
+  })();
+
+  // Turn 1 keeps active-turn images intact up to maxActiveTurnToolResultMediaEvents.
+  assertEquals(
+    observedImageCounts,
+    [
+      ...Array.from(
+        { length: maxActiveTurnToolResultMediaEvents + 1 },
+        (_, i) => i,
+      ),
+      maxActiveTurnToolResultMediaEvents,
+      maxActiveTurnToolResultMediaEvents,
+    ],
+  );
+
+  // Verify during an active 6-image turn, shot1 stays visible to isMediaUrlAlreadyVisibleInHistory.
+  const midTurnHistory: HistoryEvent[] = [
+    participantUtteranceTurn({ name: "user", text: "inspect 6 docs" }),
+  ];
+  let midIter = 0;
+  await injectCallModel(() => {
+    midIter++;
+    if (midIter <= 6) {
+      return Promise.resolve([
+        toolUseTurnWithMetadata(
+          {
+            id: `mid-call-${midIter}`,
+            name: "read_image",
+            args: { name: `doc${midIter}` },
+          },
+          {
+            type: "gemini",
+            responseId: `mid-resp-${midIter}`,
+            thoughtSignature: `mid-sig-${midIter}`,
+          },
+        ),
+      ]);
+    }
+    if (midIter === 7) {
+      return Promise.resolve([
+        toolUseTurnWithMetadata(
+          {
+            id: "mid-vis",
+            name: "check_vis",
+            args: {
+              url: "https://storage.googleapis.com/example-bucket/doc1.jpg",
+            },
+          },
+          {
+            type: "gemini",
+            responseId: "mid-resp-7",
+            thoughtSignature: "mid-sig-7",
+          },
+        ),
+      ]);
+    }
+    return Promise.resolve([ownUtteranceTurn("All 6 docs checked.")]);
+  })(async () => {
+    const checkVisibilityTool = tool({
+      name: "check_vis",
+      description: "Check visibility.",
+      parameters: z.object({ url: z.string() }),
+      handler: async ({ url }) => {
+        observedVisibility.push(
+          await isMediaUrlAlreadyVisibleInHistory(midTurnHistory, url),
+        );
+        return "checked";
+      },
+    });
+    await agentDeps(midTurnHistory)(runAgent)({
+      maxIterations: 15,
+      tools: [readImageTool, checkVisibilityTool],
+      prompt: "You are a helpful assistant.",
+      timezoneIANA: "UTC",
+    });
+  })();
+  assertEquals(
+    observedVisibility,
+    [true],
+    "First image in a 6-image active turn must still report visible to avoid redundant re-fetches",
+  );
+
+  // Turn 2: prior-turn images prune down to maxRetainedToolResultMediaEvents (3),
+  // and adding 3 new images in Turn 2 does NOT evict any of the 3 kept prior-turn images.
+  history.push(
+    participantUtteranceTurn({ name: "user", text: "now check 3 more" }),
+  );
+  const turn2Counts: number[] = [];
+  const turn2PriorCaptions: string[][] = [];
+  let t2Iter = 0;
+  await injectCallModel((events) => {
+    t2Iter++;
+    const attached = events.filter(
+      (e): e is Extract<HistoryEvent, { type: "tool_result" }> =>
+        e.type === "tool_result" && (e.attachments ?? []).length > 0,
+    );
+    turn2Counts.push(attached.length);
+    turn2PriorCaptions.push(
+      attached
+        .map((e) => e.attachments?.[0]?.caption ?? "")
+        .filter((c) => c.startsWith("/work/shot")),
+    );
+    if (t2Iter <= 3) {
+      return Promise.resolve([
+        toolUseTurnWithMetadata(
+          {
+            id: `t2-call-${t2Iter}`,
+            name: "read_image",
+            args: { name: `extra${t2Iter}` },
+          },
+          {
+            type: "gemini",
+            responseId: `t2-resp-${t2Iter}`,
+            thoughtSignature: `t2-sig-${t2Iter}`,
+          },
+        ),
+      ]);
+    }
+    return Promise.resolve([ownUtteranceTurn("Checked 3 more.")]);
   })(async () => {
     await agentDeps(history)(runAgent)({
       maxIterations: 10,
@@ -201,7 +341,13 @@ Deno.test("runAgent bounds accumulated tool_result images passed to callModel ac
     });
   })();
 
-  assertEquals(observedImageCounts, [0, 1, 2, 3, 3, 3]);
+  assertEquals(turn2Counts, [3, 4, 5, 6]);
+  assertEquals(turn2PriorCaptions, [
+    ["/work/shot10.jpg", "/work/shot11.jpg", "/work/shot12.jpg"],
+    ["/work/shot10.jpg", "/work/shot11.jpg", "/work/shot12.jpg"],
+    ["/work/shot10.jpg", "/work/shot11.jpg", "/work/shot12.jpg"],
+    ["/work/shot10.jpg", "/work/shot11.jpg", "/work/shot12.jpg"],
+  ]);
 });
 
 Deno.test("isMediaUrlAlreadyVisibleInHistory allows re-inspecting a media URL once pruned from active window", async () => {
@@ -305,8 +451,35 @@ Deno.test("runAgent preserves all images in an unread parallel tool_result batch
   );
   assertEquals(
     observedCaptionsPerIter[2].length,
-    maxRetainedToolResultMediaEvents,
-    "After the parallel batch has been seen, older images should prune back to maxRetainedToolResultMediaEvents",
+    7,
+    "Within the same active turn, adding a 7th image must keep prior batch images intact to preserve prefix cache",
+  );
+
+  // Subsequent turn prunes prior-turn images back down to maxRetainedToolResultMediaEvents.
+  history.push(
+    participantUtteranceTurn({ name: "user", text: "summarize the pages" }),
+  );
+  const nextTurnCounts: number[] = [];
+  await injectCallModel((events) => {
+    nextTurnCounts.push(
+      events.filter(
+        (e): e is Extract<HistoryEvent, { type: "tool_result" }> =>
+          e.type === "tool_result" && (e.attachments ?? []).length > 0,
+      ).length,
+    );
+    return Promise.resolve([ownUtteranceTurn("Summary ready.")]);
+  })(async () => {
+    await agentDeps(history)(runAgent)({
+      maxIterations: 4,
+      tools: [readImageTool],
+      prompt: "You are a helpful assistant.",
+      timezoneIANA: "UTC",
+    });
+  })();
+  assertEquals(
+    nextTurnCounts,
+    [maxRetainedToolResultMediaEvents],
+    "On a subsequent turn, older tool images should prune back to maxRetainedToolResultMediaEvents",
   );
 });
 
@@ -739,5 +912,205 @@ Deno.test("estimateTokensLocal and estimateEventTokenUpperBound account for mult
         estimateTokensLocal(plainToolResult) < estimatedMediaAttachmentTokens,
     true,
     "Non-rendered tool_result attachments must not add multimodal image token overhead",
+  );
+});
+
+Deno.test("projectHistoryToModelContext prunes settled-session re-inspectable participant files while keeping same-session, unread, and inline media", async () => {
+  const sessionStart = Date.parse("2026-06-01T10:00:00Z");
+  const nextSessionStart = sessionStart + 45 * 60 * 1000;
+  const settledFileUrl =
+    "https://storage.googleapis.com/example-bucket/settled-doc.pdf";
+  const sameSessionFileUrl =
+    "https://storage.googleapis.com/example-bucket/recent-doc.jpg";
+  const rawHistory: HistoryEvent[] = [
+    {
+      id: "old-file-msg",
+      type: "participant_utterance",
+      isOwn: false,
+      name: "user",
+      text: "Here is an earlier PDF",
+      timestamp: sessionStart,
+      attachments: [{
+        kind: "file",
+        mimeType: "application/pdf",
+        fileUri: settledFileUrl,
+        caption: "settled-doc.pdf",
+      }],
+    },
+    {
+      id: "old-inline-msg",
+      type: "participant_utterance",
+      isOwn: false,
+      name: "user",
+      text: "Here is an inline image",
+      timestamp: sessionStart + 1_000,
+      attachments: [{
+        kind: "inline",
+        mimeType: "image/jpeg",
+        dataBase64: "AAAA",
+        caption: "inline-photo.jpg",
+      }],
+    },
+    {
+      id: "old-reply",
+      type: "own_utterance",
+      isOwn: true,
+      text: "Saved both.",
+      timestamp: sessionStart + 2_000,
+    },
+    {
+      id: "recent-file-msg",
+      type: "participant_utterance",
+      isOwn: false,
+      name: "user",
+      text: "Recent photo in new session",
+      timestamp: nextSessionStart,
+      attachments: [{
+        kind: "file",
+        mimeType: "image/jpeg",
+        fileUri: sameSessionFileUrl,
+        caption: "recent-doc.jpg",
+      }],
+    },
+    {
+      id: "recent-reply",
+      type: "own_utterance",
+      isOwn: true,
+      text: "Got the recent photo.",
+      timestamp: nextSessionStart + 1_000,
+    },
+    {
+      id: "follow-up",
+      type: "participant_utterance",
+      isOwn: false,
+      name: "user",
+      text: "What next?",
+      timestamp: nextSessionStart + 2_000,
+    },
+  ];
+
+  const projected = await projectHistoryToModelContext({
+    rawHistory,
+    timezoneIANA: "UTC",
+    onlyUseCachedSummaries: true,
+  });
+  const byId = (id: string) =>
+    projected.find(
+      (e): e is Extract<HistoryEvent, { type: "participant_utterance" }> =>
+        e.id === id && e.type === "participant_utterance",
+    );
+
+  assertEquals(byId("old-file-msg")?.attachments ?? [], []);
+  assert(
+    byId("old-file-msg")?.text.includes(omittedParticipantMediaNoticePrefix),
+    "Settled-session file attachment should be pruned to omitted URL notice",
+  );
+  assertEquals(
+    await isMediaUrlAlreadyVisibleInHistory(rawHistory, settledFileUrl, {
+      onlyUseCachedSummaries: true,
+    }),
+    false,
+  );
+  assertEquals(byId("old-inline-msg")?.attachments?.length, 1);
+  assertEquals(byId("recent-file-msg")?.attachments?.length, 1);
+  assertEquals(
+    await isMediaUrlAlreadyVisibleInHistory(rawHistory, sameSessionFileUrl, {
+      onlyUseCachedSummaries: true,
+    }),
+    true,
+  );
+});
+
+Deno.test("runAgent does not evict an unread participant media burst mid-turn after an interim acknowledgement", async () => {
+  const burst = ["b1", "b2", "b3", "b4"];
+  const history: HistoryEvent[] = burst.map((name) =>
+    participantUtteranceTurn({
+      name: "user",
+      text: `Photo ${name}`,
+      attachments: [{
+        kind: "file",
+        mimeType: "image/jpeg",
+        fileUri: `https://storage.googleapis.com/example-bucket/${name}.jpg`,
+        caption: `${name}.jpg`,
+      }],
+    })
+  );
+  const checkTool = tool({
+    name: "save_photos",
+    description: "Save photos.",
+    parameters: z.object({}),
+    handler: () => Promise.resolve("saved"),
+  });
+  const observedCounts: number[] = [];
+  let iter = 0;
+
+  await injectCallModel((events) => {
+    iter++;
+    observedCounts.push(
+      events.filter(
+        (e): e is Extract<HistoryEvent, { type: "participant_utterance" }> =>
+          e.type === "participant_utterance" &&
+          (e.attachments ?? []).length > 0,
+      ).length,
+    );
+    if (iter === 1) {
+      return Promise.resolve([
+        ownUtteranceTurn("Saving your four photos now."),
+        toolUseTurnWithMetadata(
+          { id: "save-call-1", name: "save_photos", args: {} },
+          {
+            type: "gemini",
+            responseId: "resp-ack",
+            thoughtSignature: "sig-ack",
+          },
+        ),
+      ]);
+    }
+    return Promise.resolve([ownUtteranceTurn("All four photos saved.")]);
+  })(async () => {
+    await agentDeps(history)(runAgent)({
+      maxIterations: 4,
+      tools: [checkTool],
+      prompt: "You are a helpful assistant.",
+      timezoneIANA: "UTC",
+    });
+  })();
+
+  assertEquals(
+    observedCounts,
+    [4, 4],
+    "Interim acknowledgement + tool_call must not evict photo #1 mid-turn",
+  );
+});
+
+Deno.test("estimateTokensLocal and estimateEventTokenUpperBound estimate PDF attachments consistently", () => {
+  const textOnly = participantUtteranceTurn({
+    name: "user",
+    text: "Review this statement",
+  });
+  const makePdf = (dataBase64: string) =>
+    participantUtteranceTurn({
+      name: "user",
+      text: "Review this statement",
+      attachments: [{
+        kind: "inline",
+        mimeType: "application/pdf",
+        dataBase64,
+      }],
+    });
+  const tinyPdf = makePdf("AAAA");
+  const bigPdf = makePdf("A".repeat(12_000));
+  const deltaTiny = estimateTokensLocal(tinyPdf) -
+    estimateTokensLocal(textOnly);
+  const deltaBig = estimateTokensLocal(bigPdf) - estimateTokensLocal(textOnly);
+
+  assertEquals(deltaTiny, deltaBig, "PDF base64 length must not affect tokens");
+  assert(
+    deltaBig >= estimatedPdfAttachmentTokens,
+    `Expected PDF token delta >= ${estimatedPdfAttachmentTokens}, got ${deltaBig}`,
+  );
+  assert(
+    estimateEventTokenUpperBound(bigPdf) >= estimateTokensLocal(bigPdf),
+    "Upper bound must remain >= local estimate for PDF events",
   );
 });

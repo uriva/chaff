@@ -29,7 +29,10 @@ import {
   injectCallModelWrapper,
   learnSkillToolName,
   overrideTime,
+  projectHistoryToModelContext,
   setThinkingLevelToolName,
+  stalePlainThoughtRetentionMs,
+  waitAllPreModelDecisions,
 } from "../src/agent.ts";
 import { agentDeps } from "../test_helpers.ts";
 
@@ -521,6 +524,347 @@ Deno.test(
       upgradeLevels,
       [ThinkingLevel.HIGH],
       "Must always allow LOW->HIGH upgrade even when cache is warm",
+    );
+
+    // 4. Warm cache LOW -> MEDIUM: must stay LOW to avoid busting cache bucket
+    const warmLowToMedLevels: (ThinkingLevel | undefined)[] = [];
+    await overrideTime(() => now)(() =>
+      pipe(
+        injectCallModel(() => Promise.resolve([ownUtteranceTurn("Handled.")])),
+        injectCallModelWrapper(({ thinkingLevel, inner }) => {
+          warmLowToMedLevels.push(thinkingLevel);
+          return inner;
+        }),
+        agentDeps(warmLowHistory),
+      )(() =>
+        runAgent({
+          maxIterations: 2,
+          tools: [],
+          prompt: largePrompt,
+          thinkingLevel: ThinkingLevel.MEDIUM,
+          timezoneIANA: "UTC",
+        })
+      )()
+    )();
+    assertEquals(
+      warmLowToMedLevels,
+      [ThinkingLevel.LOW],
+      "Must suppress LOW->MEDIUM switch while prefix cache is warm (<5m) on a large prefix",
+    );
+
+    // 5. Cold cache LOW -> MEDIUM: must switch to MEDIUM normally
+    const coldLowHistory = makeWarmHighHistory(10 * 60_000).map((e) =>
+      e.id === "auto-thinking-1" && e.type === "tool_call"
+        ? { ...e, parameters: { thinkingLevel: ThinkingLevel.LOW } }
+        : e
+    );
+    const coldLowToMedLevels: (ThinkingLevel | undefined)[] = [];
+    await overrideTime(() => now)(() =>
+      pipe(
+        injectCallModel(() => Promise.resolve([ownUtteranceTurn("Handled.")])),
+        injectCallModelWrapper(({ thinkingLevel, inner }) => {
+          coldLowToMedLevels.push(thinkingLevel);
+          return inner;
+        }),
+        agentDeps(coldLowHistory),
+      )(() =>
+        runAgent({
+          maxIterations: 2,
+          tools: [],
+          prompt: largePrompt,
+          thinkingLevel: ThinkingLevel.MEDIUM,
+          timezoneIANA: "UTC",
+        })
+      )()
+    )();
+    assertEquals(
+      coldLowToMedLevels,
+      [ThinkingLevel.MEDIUM],
+      "Must allow LOW->MEDIUM switch once cache window (>=5m) has expired",
+    );
+  },
+);
+
+Deno.test(
+  "cold-turn HIGH->LOW downgrade stays LOW on iteration 2 even when iteration 1 executes a fast tool before background decision persists",
+  async () => {
+    const now = 1_700_000_000_000;
+    const largePrompt = "You are an assistant.\n" +
+      "Detailed reference guideline for operations.\n".repeat(450);
+    const history: HistoryEvent[] = [
+      {
+        id: "u-1",
+        type: "participant_utterance",
+        isOwn: false,
+        name: "user",
+        text: "Design the architecture.",
+        timestamp: now - 10 * 60_000 - 5_000,
+      },
+      {
+        id: "auto-thinking-1",
+        type: "tool_call",
+        isOwn: true,
+        name: setThinkingLevelToolName,
+        parameters: { thinkingLevel: ThinkingLevel.HIGH },
+        timestamp: now - 10 * 60_000 - 4_000,
+      },
+      {
+        id: "auto-thinking-1-res",
+        type: "tool_result",
+        isOwn: true,
+        toolCallId: "auto-thinking-1",
+        result: "Thinking level set to HIGH.",
+        timestamp: now - 10 * 60_000 - 3_900,
+      },
+      {
+        id: "a-1",
+        type: "own_utterance",
+        isOwn: true,
+        text: "Here is the architecture.",
+        timestamp: now - 10 * 60_000,
+      },
+      {
+        id: "u-2",
+        type: "participant_utterance",
+        isOwn: false,
+        name: "user",
+        text: "Check status.",
+        timestamp: now,
+      },
+    ];
+    const pingTool = tool({
+      name: "ping",
+      description: "Ping service.",
+      parameters: z.object({}),
+      handler: () => Promise.resolve("ok"),
+    });
+    const dummySkill: Skill = {
+      name: "notes",
+      description: "Manage notes.",
+      instructions: "Use save_note.",
+      tools: [],
+    };
+    const observedLevels: (ThinkingLevel | undefined)[] = [];
+    let iter = 0;
+
+    await overrideTime(() => now)(() =>
+      pipe(
+        injectDecisionModel(() =>
+          new Promise<Record<string, DecisionAnswer>>((resolve) =>
+            setTimeout(() => resolve({}), 80)
+          )
+        ),
+        injectCallModel(() => {
+          iter++;
+          if (iter === 1) {
+            return Promise.resolve([
+              {
+                id: "call-ping-cold",
+                type: "tool_call",
+                isOwn: true,
+                name: "ping",
+                parameters: {},
+                timestamp: now,
+              },
+            ]);
+          }
+          return Promise.resolve([ownUtteranceTurn("Status is ok.")]);
+        }),
+        injectCallModelWrapper(({ thinkingLevel, inner }) => {
+          observedLevels.push(thinkingLevel);
+          return inner;
+        }),
+        agentDeps(history),
+      )(() =>
+        runAgent({
+          maxIterations: 4,
+          tools: [pingTool],
+          skills: [dummySkill],
+          prompt: largePrompt,
+          thinkingLevel: ThinkingLevel.LOW,
+          timezoneIANA: "UTC",
+        })
+      )()
+    )();
+    await waitAllPreModelDecisions();
+
+    assertEquals(
+      observedLevels,
+      [ThinkingLevel.LOW, ThinkingLevel.LOW],
+      "Iter 1 tool_call must not make Iter 2 misclassify a cold turn's prior HIGH as warm",
+    );
+  },
+);
+
+Deno.test(
+  "background auto-clean is deferred until turn end on multi-iteration turns and persisted once turn finishes",
+  async () => {
+    const now = 1_700_000_000_000;
+    const filler = "verbose log entry detail ".repeat(650);
+    const history: HistoryEvent[] = [
+      ...[1, 2, 3].flatMap((n): HistoryEvent[] => [
+        {
+          id: `u-${n}`,
+          type: "participant_utterance",
+          isOwn: false,
+          name: "user",
+          text: `Step ${n}`,
+          timestamp: now - (20 - n) * 60_000,
+        },
+        {
+          id: `c-${n}`,
+          type: "tool_call",
+          isOwn: true,
+          name: "fetch_data",
+          parameters: { n },
+          timestamp: now - (20 - n) * 60_000 + 1_000,
+        },
+        {
+          id: `r-${n}`,
+          type: "tool_result",
+          isOwn: true,
+          toolCallId: `c-${n}`,
+          result: filler,
+          timestamp: now - (20 - n) * 60_000 + 2_000,
+        },
+        {
+          id: `a-${n}`,
+          type: "own_utterance",
+          isOwn: true,
+          text: `Done step ${n}.`,
+          timestamp: now - (20 - n) * 60_000 + 3_000,
+        },
+      ]),
+      {
+        id: "u-now",
+        type: "participant_utterance",
+        isOwn: false,
+        name: "user",
+        text: "Run final check.",
+        timestamp: now,
+      },
+    ];
+    const checkTool = tool({
+      name: "check_now",
+      description: "Check now.",
+      parameters: z.object({}),
+      handler: async () => {
+        await new Promise((r) => setTimeout(r, 80));
+        return "all ok";
+      },
+    });
+    let autoCleanPresentOnIter2 = false;
+    let iter = 0;
+
+    await overrideTime(() => now)(() =>
+      pipe(
+        injectDecisionModel((_state, questions) =>
+          Promise.resolve(
+            Object.fromEntries(
+              Object.keys(questions).map((k) => [
+                k,
+                k === "thinking_level"
+                  ? { type: "choice" as const, choice: "high" }
+                  : { type: "noul" as const, noul: 0.95 },
+              ]),
+            ),
+          )
+        ),
+        injectCallModel(() => {
+          iter++;
+          if (iter === 1) {
+            return Promise.resolve([
+              {
+                id: "call-check-now",
+                type: "tool_call",
+                isOwn: true,
+                name: "check_now",
+                parameters: {},
+                timestamp: now,
+              },
+            ]);
+          }
+          autoCleanPresentOnIter2 = history.some((e) =>
+            e.type === "tool_call" && e.id.startsWith("auto-clean-")
+          );
+          return Promise.resolve([ownUtteranceTurn("Final check passed.")]);
+        }),
+        agentDeps(history),
+      )(() =>
+        runAgent({
+          maxIterations: 4,
+          tools: [checkTool],
+          prompt: "You are a helpful assistant.",
+          timezoneIANA: "UTC",
+        })
+      )()
+    )();
+    await waitAllPreModelDecisions();
+
+    assertEquals(
+      autoCleanPresentOnIter2,
+      false,
+      "auto-clean must not mutate history mid-turn before Iter 2",
+    );
+    assertEquals(
+      history.some((e) =>
+        e.type === "tool_call" && e.id.startsWith("auto-clean-")
+      ),
+      true,
+      "Deferred auto-clean must be persisted once the turn ends",
+    );
+  },
+);
+
+Deno.test(
+  "digestStalePlainThought freezes to activeTurnStartedAt so thoughts crossing 30m mid-turn never mutate",
+  async () => {
+    const turnStart = 1_700_000_000_000;
+    const thoughtTs = turnStart - stalePlainThoughtRetentionMs + 5_000;
+    const fullNote = "Important platform context. ".repeat(15);
+    const history: HistoryEvent[] = [
+      {
+        id: "u-old",
+        type: "participant_utterance",
+        isOwn: false,
+        name: "user",
+        text: "Start task",
+        timestamp: thoughtTs - 1_000,
+      },
+      {
+        id: "note-1",
+        type: "own_thought",
+        isOwn: true,
+        text: fullNote,
+        timestamp: thoughtTs,
+      },
+    ];
+
+    const atStart = await overrideTime(() => turnStart)(() =>
+      projectHistoryToModelContext({
+        rawHistory: history,
+        timezoneIANA: "UTC",
+        activeTurnStartedAt: turnStart,
+      })
+    )();
+    const laterInTurn = await overrideTime(() => turnStart + 60_000)(() =>
+      projectHistoryToModelContext({
+        rawHistory: history,
+        timezoneIANA: "UTC",
+        activeTurnStartedAt: turnStart,
+      })
+    )();
+
+    const getNote = (events: HistoryEvent[]) => {
+      const ev = events.find((e) => e.id === "note-1");
+      return ev && ev.type === "own_thought" ? ev.text : undefined;
+    };
+
+    assertEquals(getNote(atStart), fullNote);
+    assertEquals(
+      getNote(laterInTurn),
+      fullNote,
+      "Plain own_thought crossing 30m mid-turn must stay frozen to activeTurnStartedAt",
     );
   },
 );
