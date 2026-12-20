@@ -257,6 +257,30 @@ export const readScratchFileToolName = "read_scratch_file";
 const defaultScratchPadThreshold = 15000;
 const maxScratchReadLines = 200;
 const maxScratchLineChars = 2000;
+const minPrettyJsonChars = 2_000;
+const maxPrettyScratchChars = 2_000_000;
+
+const formatSingleLineJsonForScratch = (content: string): string => {
+  if (
+    content.length <= minPrettyJsonChars ||
+    content.split("\n", 4).length > 3
+  ) {
+    return content;
+  }
+  const trimmed = content.trim();
+  if (
+    (!trimmed.startsWith("{") || !trimmed.endsWith("}")) &&
+    (!trimmed.startsWith("[") || !trimmed.endsWith("]"))
+  ) {
+    return content;
+  }
+  try {
+    const pretty = JSON.stringify(JSON.parse(trimmed), null, 2);
+    return pretty.length <= maxPrettyScratchChars ? pretty : content;
+  } catch {
+    return content;
+  }
+};
 
 const truncateScratchLine = (line: string, lineNumber: number): string =>
   line.length > maxScratchLineChars
@@ -383,7 +407,10 @@ const sliceSingleLineChars = (
   const line = lines[safeLine - 1] ?? "";
   const safeOffset = Math.max(0, charOffset);
   if (safeOffset >= line.length) {
-    return `[Line ${safeLine} has ${line.length} chars total; charOffset=${safeOffset} is past end of line.]`;
+    const multiLineHint = total > 1
+      ? ` This scratch pad has ${total} lines — paginate with startLine/numLines or grep instead of charOffset.`
+      : "";
+    return `[Line ${safeLine} has ${line.length} chars total; charOffset=${safeOffset} is past end of line.${multiLineHint}]`;
   }
   const chunk = line.slice(safeOffset, safeOffset + maxScratchLineChars);
   const nextOffset = safeOffset + chunk.length;
@@ -1720,7 +1747,10 @@ async <T extends ZodType>(fc: FunctionCall): Promise<
       prefix.length + rawText.length + savedNotice.length > threshold)
   );
   if (shouldSpill) {
-    await scratchPad.set(toolCallId, scratchText);
+    const storedScratch = explicitScratch === undefined
+      ? formatSingleLineJsonForScratch(scratchText)
+      : scratchText;
+    await scratchPad.set(toolCallId, storedScratch);
     const { head, tail } = explicitScratch !== undefined
       ? splitDisplayWrapper(rawText, scratchText)
       : { head: "", tail: "" };
@@ -1729,7 +1759,7 @@ async <T extends ZodType>(fc: FunctionCall): Promise<
       result: formatSpilledToolResult(
         prefix + head,
         toolCallId,
-        scratchText,
+        storedScratch,
         threshold,
         tail,
       ),
@@ -3716,10 +3746,12 @@ const skillReusedAfterDeactivation = (
   history: HistoryEvent[],
   skillName: string,
   skills: Skill[] = [],
+  priorEventIds?: ReadonlySet<string>,
 ): boolean => {
   const key = skillName.toLowerCase();
   const refusedUnlearns = refusedUnlearnCallIds(history);
   return currentRequestEvents(history)
+    .filter((e) => !priorEventIds?.has(e.id))
     .filter((e) => skillNameFromToolCall(e, skills) === key)
     .map((e) => isUnlearnToolCall(e) && !refusedUnlearns.has(e.id))
     .reduce(
@@ -3735,12 +3767,13 @@ const skillUnlearnSkipReason = (
   history: HistoryEvent[] | undefined,
   skillName: string,
   skills: Skill[] = [],
+  priorEventIds?: ReadonlySet<string>,
 ): SkillUnlearnSkipReason | undefined => {
   if (!history) return undefined;
   if (!activeSkillNames(history, skills).has(skillName.toLowerCase())) {
     return "not_active";
   }
-  return skillReusedAfterDeactivation(history, skillName, skills)
+  return skillReusedAfterDeactivation(history, skillName, skills, priorEventIds)
     ? "still_in_use"
     : undefined;
 };
@@ -3790,6 +3823,7 @@ export const createSkillTools = (
   skills: Skill[],
   // deno-lint-ignore no-explicit-any
   topLevelTools?: RegularTool<any>[] | (() => RegularTool<any>[]),
+  priorEventIds?: ReadonlySet<string>,
   // deno-lint-ignore no-explicit-any
 ): RegularTool<any>[] => {
   const skillMap = Object.fromEntries(
@@ -3871,6 +3905,7 @@ export const createSkillTools = (
         await historyExcludingToolCall(toolCallId),
         skillName,
         skills,
+        priorEventIds,
       );
       return skipReason
         ? skillUnlearnedSkippedMessage(skillName, skipReason)
@@ -5073,10 +5108,20 @@ export const runAbstractAgent = (
         )
         : []),
     ];
+    const initialHistory = await getHistory();
+    const activeTurnClockAt = generateTimestamp();
+    const startedFromDeferredWakeup = isDeferredToolWakeupHistory(
+      initialHistory,
+    );
+    const priorEventIdsForUnlearnGuard = startedFromDeferredWakeup
+      ? undefined
+      : new Set(initialHistory.map((e) => e.id));
     const skillsArr = deduplicateSkills(skills ?? []);
     const allTools = [
       ...baseTools,
-      ...(nonempty(skillsArr) ? createSkillTools(skillsArr, baseTools) : []),
+      ...(nonempty(skillsArr)
+        ? createSkillTools(skillsArr, baseTools, priorEventIdsForUnlearnGuard)
+        : []),
     ];
     let c = 0;
     let ephemeralHistory: HistoryEvent[] = [];
@@ -5098,11 +5143,6 @@ export const runAbstractAgent = (
     let pendingToUnlearn: Skill[] = [];
     let hasTriggeredPreModelDecisions = false;
     let turnEnded = false;
-    const initialHistory = await getHistory();
-    const activeTurnClockAt = generateTimestamp();
-    const startedFromDeferredWakeup = isDeferredToolWakeupHistory(
-      initialHistory,
-    );
     const trimmedTurnContext = spec.turnContext?.trim();
     const lastInitialEvent = initialHistory[initialHistory.length - 1];
     const turnContextAnchorId = lastInitialEvent?.id;

@@ -7,10 +7,14 @@ import {
   forcedStopUtterance,
   type HistoryEvent,
   injectCallModel,
+  learnSkillToolName,
   maxToolOutputChars,
+  ownThoughtTurn,
   ownUtteranceTurn,
   participantUtteranceTurn,
   runCommandToolName,
+  skillUnlearnedSuccessMessage,
+  skillUnlearnSkippedMarkerText,
   type ToolOutputScratchPad,
   unlearnSkillToolName,
 } from "../src/agent.ts";
@@ -219,5 +223,224 @@ Deno.test(
       e.type === "own_utterance" && e.text === forcedStopUtterance
     );
     assertEquals(forcedStops.length, 0);
+  },
+);
+
+Deno.test(
+  "unlearn_skill allows deactivation in a new proactive run after a prior proactive run deactivated the same skill, while still blocking same-run thrashing",
+  async () => {
+    const sampleSkill = {
+      name: "alpha",
+      description: "Alpha helper",
+      instructions: "Use alpha/ping",
+      tools: [{
+        name: "ping",
+        description: "Ping",
+        parameters: z.object({ v: z.string() }),
+        handler: ({ v }: { v: string }) => Promise.resolve(`pong:${v}`),
+      }],
+    };
+    const priorUnlearnCallId = "old-unlearn-1";
+    const history: HistoryEvent[] = [
+      ownThoughtTurn("PROACTIVE TASK: Day 1 notification"),
+      {
+        type: "tool_call",
+        id: "old-learn-1",
+        name: learnSkillToolName,
+        parameters: { skillName: "alpha" },
+        isOwn: true,
+        timestamp: 100,
+      },
+      {
+        type: "tool_result",
+        id: "old-learn-1-res",
+        toolCallId: "old-learn-1",
+        result: 'Skill "alpha" learned successfully.',
+        isOwn: true,
+        timestamp: 101,
+      },
+      {
+        type: "tool_call",
+        id: priorUnlearnCallId,
+        name: unlearnSkillToolName,
+        parameters: { skillName: "alpha" },
+        isOwn: true,
+        timestamp: 102,
+      },
+      {
+        type: "tool_result",
+        id: "old-unlearn-1-res",
+        toolCallId: priorUnlearnCallId,
+        result: skillUnlearnedSuccessMessage("alpha"),
+        isOwn: true,
+        timestamp: 103,
+      },
+      ownThoughtTurn("PROACTIVE TASK: Day 6 notification"),
+    ];
+    const turns: HistoryEvent[][] = [
+      [{
+        type: "tool_call",
+        id: "new-ping-1",
+        name: runCommandToolName,
+        parameters: { command: "alpha/ping", params: { v: "day6" } },
+        isOwn: true,
+        timestamp: 600,
+      }],
+      [{
+        type: "tool_call",
+        id: "new-unlearn-1",
+        name: unlearnSkillToolName,
+        parameters: { skillName: "alpha" },
+        isOwn: true,
+        timestamp: 601,
+      }],
+      [{
+        type: "tool_call",
+        id: "new-ping-2",
+        name: runCommandToolName,
+        parameters: { command: "alpha/ping", params: { v: "day6-again" } },
+        isOwn: true,
+        timestamp: 602,
+      }],
+      [{
+        type: "tool_call",
+        id: "new-unlearn-2",
+        name: unlearnSkillToolName,
+        parameters: { skillName: "alpha" },
+        isOwn: true,
+        timestamp: 603,
+      }],
+      [ownUtteranceTurn("Done.")],
+    ];
+    let idx = 0;
+    await injectCallModel(() =>
+      Promise.resolve(turns[idx++] ?? [ownUtteranceTurn("Done.")])
+    )(async () => {
+      await agentDeps(history)(runAgent)({
+        maxIterations: 10,
+        tools: [],
+        skills: [sampleSkill],
+        prompt: "You are a proactive assistant.",
+        timezoneIANA: "UTC",
+      });
+    })();
+
+    const firstUnlearnResult = history.find(
+      (e): e is Extract<HistoryEvent, { type: "tool_result" }> =>
+        e.type === "tool_result" && e.toolCallId === "new-unlearn-1",
+    );
+    const secondUnlearnResult = history.find(
+      (e): e is Extract<HistoryEvent, { type: "tool_result" }> =>
+        e.type === "tool_result" && e.toolCallId === "new-unlearn-2",
+    );
+    assert(firstUnlearnResult, "Expected tool_result for new-unlearn-1");
+    assertEquals(
+      firstUnlearnResult.result,
+      skillUnlearnedSuccessMessage("alpha"),
+    );
+    assert(secondUnlearnResult, "Expected tool_result for new-unlearn-2");
+    assertStringIncludes(
+      secondUnlearnResult.result,
+      skillUnlearnSkippedMarkerText,
+    );
+  },
+);
+
+Deno.test(
+  "spilled single-line JSON formats to multi-line before preview/notice and charOffset past EOL hints startLine pagination",
+  async () => {
+    const entries: Record<string, string> = {};
+    const scratchPad = makeMemoryScratchPad(entries);
+    const payload = JSON.stringify({
+      events: Array.from({ length: 250 }, (_, i) => ({
+        id: `evt-${i}`,
+        title: `Event number ${i}`,
+        detail: "Repeated descriptive text for testing spill formatting.",
+      })),
+    });
+    assert(!payload.includes("\n"));
+    assert(payload.length > maxToolOutputChars);
+
+    const bigJsonTool = {
+      name: "get_big_json",
+      description: "Returns a large single-line JSON payload.",
+      parameters: z.object({}),
+      handler: () => Promise.resolve(payload),
+    };
+    const history: HistoryEvent[] = [
+      participantUtteranceTurn({ name: "user", text: "fetch json" }),
+    ];
+    let idx = 0;
+    const turns: HistoryEvent[][] = [
+      [{
+        type: "tool_call",
+        id: "json-call-1",
+        name: "get_big_json",
+        parameters: {},
+        isOwn: true,
+        timestamp: 1,
+      }],
+      [{
+        type: "tool_call",
+        id: "bad-offset-call",
+        name: "read_scratch_file",
+        parameters: { id: "json-call-1", startLine: 1, charOffset: 15000 },
+        isOwn: true,
+        timestamp: 2,
+      }],
+      [ownUtteranceTurn("Fetched.")],
+    ];
+    await injectCallModel(() =>
+      Promise.resolve(turns[idx++] ?? [ownUtteranceTurn("Fetched.")])
+    )(async () => {
+      await agentDeps(history)(runAgent)({
+        maxIterations: 6,
+        tools: [bigJsonTool],
+        prompt: "You are a helpful assistant.",
+        timezoneIANA: "UTC",
+        toolOutputScratchPad: scratchPad,
+      });
+    })();
+
+    const spillResult = history.find(
+      (e): e is Extract<HistoryEvent, { type: "tool_result" }> =>
+        e.type === "tool_result" && e.toolCallId === "json-call-1",
+    );
+    assert(spillResult, "Expected spilled tool result");
+    const linesMatch = spillResult.result.match(/(\d+) lines total/);
+    assert(
+      linesMatch,
+      `Expected multi-line count in notice: ${spillResult.result}`,
+    );
+    assert(
+      Number(linesMatch[1]) > 10,
+      `Expected pretty-printed multi-line totalLines > 10, got ${
+        linesMatch[1]
+      }`,
+    );
+    const startLineMatch = spillResult.result.match(/startLine:\s*(\d+)/);
+    assert(startLineMatch, `Expected startLine hint: ${spillResult.result}`);
+
+    const badOffsetResult = history.find(
+      (e): e is Extract<HistoryEvent, { type: "tool_result" }> =>
+        e.type === "tool_result" && e.toolCallId === "bad-offset-call",
+    );
+    assert(badOffsetResult, "Expected charOffset error tool result");
+    assertStringIncludes(
+      badOffsetResult.result,
+      "paginate with startLine/numLines or grep instead of charOffset",
+    );
+
+    const readTool = createReadScratchFileTool(scratchPad);
+    const page2 = await readTool.handler(
+      { id: "json-call-1", startLine: Number(startLineMatch[1]), numLines: 20 },
+      "read-page-2",
+    );
+    assert(typeof page2 === "string");
+    assertStringIncludes(
+      page2,
+      `[Showing lines ${startLineMatch[1]}-`,
+    );
+    assertEquals(JSON.parse(entries["json-call-1"]).events.length, 250);
   },
 );
