@@ -151,6 +151,68 @@ export const booleanParseCorrection = (path: string): string =>
 export const nullOptionalOmitCorrection = (path: string): string =>
   `omitted null optional "${path}"`;
 
+export const quotedKeyUnwrapCorrection = (path: string): string =>
+  `unwrapped literal quotes around key "${path}"`;
+
+const unwrapQuotedKey = (key: string): string | undefined =>
+  key.length >= 3 &&
+    key.startsWith('"') &&
+    key.endsWith('"') &&
+    !key.slice(1, -1).includes('"')
+    ? key.slice(1, -1)
+    : undefined;
+
+const unwrapQuotedKeys = (
+  schema: any,
+  value: unknown,
+  path: Path,
+): { value: unknown; corrections: string[] } => {
+  if (Array.isArray(value)) {
+    const items = value.map((item, idx) =>
+      unwrapQuotedKeys(schema?.items, item, [...path, String(idx)])
+    );
+    return {
+      value: items.map((item) => item.value),
+      corrections: items.flatMap((item) => item.corrections),
+    };
+  }
+  if (!isPlainObject(value)) return { value, corrections: [] };
+  const props = schemaProperties(schema);
+  const additionalSchema = isPlainObject(schema?.additionalProperties)
+    ? schema.additionalProperties
+    : undefined;
+  const { obj, corrections } = Object.entries(value).reduce<
+    { obj: Record<string, unknown>; corrections: string[] }
+  >(
+    (acc, [key, rawChild]) => {
+      const candidate = unwrapQuotedKey(key);
+      const shouldUnwrap = candidate !== undefined &&
+        !(props && Object.prototype.hasOwnProperty.call(props, key)) &&
+        !Object.prototype.hasOwnProperty.call(value, candidate) &&
+        !Object.prototype.hasOwnProperty.call(acc.obj, candidate);
+      const finalKey = shouldUnwrap ? candidate : key;
+      const nextPath = [...path, finalKey];
+      const child = unwrapQuotedKeys(
+        props?.[finalKey] ?? additionalSchema,
+        rawChild,
+        nextPath,
+      );
+      return {
+        obj: { ...acc.obj, [finalKey]: child.value },
+        corrections: [
+          ...acc.corrections,
+          ...(shouldUnwrap
+            ? [quotedKeyUnwrapCorrection(nextPath.join("."))]
+            : []),
+          ...child.corrections,
+        ],
+      };
+    },
+    { obj: {}, corrections: [] },
+  );
+  return { value: obj, corrections };
+};
+
 export const parseJsonObjectString = (
   value: string,
 ): Record<string, unknown> | undefined => {
@@ -490,10 +552,12 @@ export const coerceArgs = (
     (acc, { path, value }) => setAtPath(acc, path, value),
     normalizedRoot,
   );
+  const { value: afterQuotedKeys, corrections: quotedKeyCorrections } =
+    unwrapQuotedKeys(schema, afterJsonParse, []);
   const pathIndex = new Map<string, Path[]>();
   collectPaths(schema, [], pathIndex);
-  let current: any = afterJsonParse;
-  const corrections: string[] = [...rootCorrections];
+  let current: any = afterQuotedKeys;
+  const corrections: string[] = [...rootCorrections, ...quotedKeyCorrections];
   for (let i = 0; i < 32; i++) {
     const rewrite = findRewrite(schema, current, pathIndex, current, []);
     if (!rewrite) break;

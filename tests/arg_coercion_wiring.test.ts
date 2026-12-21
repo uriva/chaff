@@ -9,6 +9,7 @@ import {
 import {
   arrayWrapCorrection,
   numberParseCorrection,
+  quotedKeyUnwrapCorrection,
   rootJsonObjectParseCorrection,
 } from "../src/argCoercion.ts";
 
@@ -517,5 +518,88 @@ Deno.test("callToResult coerces run_command parameters alias to params", async (
   }
   if (!out.result.includes("found Lost s2e1")) {
     throw new Error(`expected handler result, got: ${out.result}`);
+  }
+});
+
+Deno.test("callToResult and run_command unwrap literal quotes around object keys", async () => {
+  const sendWebhook = tool({
+    name: "send_webhook",
+    description: "send a webhook request",
+    parameters: z.object({
+      params: z.object({
+        headers: z.record(z.string(), z.string()),
+      }),
+    }),
+    handler: ({ params }) =>
+      Promise.resolve(`headers=${JSON.stringify(params.headers)}`),
+  });
+
+  const direct = await callToResult([sendWebhook])({
+    name: "send_webhook",
+    args: {
+      params: {
+        headers: { '"x-webhook-signature"': "sha256=deadbeef" },
+      },
+    },
+    id: "call-quoted-key-direct",
+  });
+  if (!direct) throw new Error("expected a result");
+  if (!direct.result.startsWith("[arguments auto-corrected:")) {
+    throw new Error(`expected correction prefix, got: ${direct.result}`);
+  }
+  if (
+    !direct.result.includes(
+      quotedKeyUnwrapCorrection("params.headers.x-webhook-signature"),
+    )
+  ) {
+    throw new Error(`expected quoted key correction, got: ${direct.result}`);
+  }
+  if (
+    !direct.result.includes(
+      'headers={"x-webhook-signature":"sha256=deadbeef"}',
+    )
+  ) {
+    throw new Error(`expected unwrapped header key, got: ${direct.result}`);
+  }
+
+  const skill = {
+    name: "net",
+    description: "network skill",
+    instructions: "x",
+    tools: [sendWebhook],
+  };
+  const skillTools = createSkillTools([skill]);
+  const runCommand = skillTools.find((t) => t.name === "run_command");
+  if (!runCommand) throw new Error("run_command missing");
+  const viaRunCommand = await runCommand.handler(
+    {
+      command: "net/send_webhook",
+      params: {
+        params: {
+          headers: { '"x-webhook-signature"': "sha256=deadbeef" },
+        },
+      },
+    },
+    "call-quoted-key-run-command",
+  );
+  if (typeof viaRunCommand !== "string") {
+    throw new Error("expected string result");
+  }
+  if (!viaRunCommand.startsWith("[arguments auto-corrected:")) {
+    throw new Error(`expected correction prefix, got: ${viaRunCommand}`);
+  }
+  if (
+    !viaRunCommand.includes(
+      quotedKeyUnwrapCorrection("params.headers.x-webhook-signature"),
+    )
+  ) {
+    throw new Error(`expected quoted key correction, got: ${viaRunCommand}`);
+  }
+  if (
+    !viaRunCommand.includes(
+      'headers={"x-webhook-signature":"sha256=deadbeef"}',
+    )
+  ) {
+    throw new Error(`expected unwrapped header key, got: ${viaRunCommand}`);
   }
 });

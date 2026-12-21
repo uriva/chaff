@@ -7,6 +7,7 @@ import {
   jsonArrayParseCorrection,
   nullOptionalOmitCorrection,
   numberParseCorrection,
+  quotedKeyUnwrapCorrection,
   rootJsonObjectParseCorrection,
 } from "../src/argCoercion.ts";
 
@@ -483,4 +484,145 @@ Deno.test("coerceArgs omits null optional value after key style rewrite and insi
     nullOptionalOmitCorrection("items.0.note"),
     nullOptionalOmitCorrection("isAnimated"),
   ]);
+});
+
+Deno.test("coerceArgs unwraps literal double quotes around nested free-form object keys", () => {
+  const schema = schemaOf(
+    z.object({
+      params: z.object({
+        headers: z.record(z.string(), z.unknown()),
+      }),
+    }),
+  );
+  const { args, corrections } = coerceArgs(schema, {
+    params: {
+      headers: {
+        '"x-webhook-signature"': "sha256=deadbeef",
+      },
+    },
+  });
+  assertEquals(args, {
+    params: {
+      headers: {
+        "x-webhook-signature": "sha256=deadbeef",
+      },
+    },
+  });
+  assertEquals(corrections, [
+    quotedKeyUnwrapCorrection("params.headers.x-webhook-signature"),
+  ]);
+});
+
+Deno.test("coerceArgs unwraps quoted object keys inside arrays", () => {
+  const schema = schemaOf(
+    z.object({
+      items: z.array(z.record(z.string(), z.string())),
+    }),
+  );
+  const { args, corrections } = coerceArgs(schema, {
+    items: [{ '"x-request-id"': "1" }],
+  });
+  assertEquals(args, {
+    items: [{ "x-request-id": "1" }],
+  });
+  assertEquals(corrections, [
+    quotedKeyUnwrapCorrection("items.0.x-request-id"),
+  ]);
+});
+
+Deno.test("coerceArgs unwraps quoted top-level and known schema property keys", () => {
+  const schema = schemaOf(
+    z.object({
+      "content-type": z.string(),
+      "x-api-key": z.string(),
+      "a b": z.string().optional(),
+      nested: z.object({
+        "x-request-id": z.string(),
+      }).optional(),
+    }),
+  );
+  const { args, corrections } = coerceArgs(schema, {
+    '"content-type"': "application/json",
+    '"x-api-key"': "abc",
+    '"a b"': "val",
+    '"nested"': { '"x-request-id"': "req-1" },
+  });
+  assertEquals(args, {
+    "content-type": "application/json",
+    "x-api-key": "abc",
+    "a b": "val",
+    nested: { "x-request-id": "req-1" },
+  });
+  assertEquals(corrections, [
+    quotedKeyUnwrapCorrection("content-type"),
+    quotedKeyUnwrapCorrection("x-api-key"),
+    quotedKeyUnwrapCorrection("a b"),
+    quotedKeyUnwrapCorrection("nested"),
+    quotedKeyUnwrapCorrection("nested.x-request-id"),
+  ]);
+});
+
+Deno.test("coerceArgs unwraps quoted keys inside stringified JSON objects", () => {
+  const schema = schemaOf(
+    z.object({
+      params: z.object({
+        headers: z.record(z.string(), z.string()),
+      }),
+    }),
+  );
+  const { args, corrections } = coerceArgs(schema, {
+    params: '{"headers": {"\\"x-webhook-signature\\"": "sha256=deadbeef"}}',
+  });
+  assertEquals(args, {
+    params: {
+      headers: {
+        "x-webhook-signature": "sha256=deadbeef",
+      },
+    },
+  });
+  assertEquals(corrections, [
+    quotedKeyUnwrapCorrection("params.headers.x-webhook-signature"),
+  ]);
+});
+
+Deno.test("coerceArgs preserves quoted keys on collision, literal schema property, inner quotes, empty quotes, and unmatched quote", () => {
+  const collisionSchema = schemaOf(
+    z.object({
+      headers: z.record(z.string(), z.string()),
+    }),
+  );
+  const collisionInput = {
+    headers: {
+      "x-webhook-signature": "real",
+      '"x-webhook-signature"': "quoted",
+    },
+  };
+  assertEquals(coerceArgs(collisionSchema, collisionInput), {
+    args: collisionInput,
+    corrections: [],
+  });
+
+  const literalPropSchema = schemaOf(
+    z.object({
+      '"content-type"': z.string(),
+    }),
+  );
+  const literalPropInput = {
+    '"content-type"': "application/json",
+  };
+  assertEquals(coerceArgs(literalPropSchema, literalPropInput), {
+    args: literalPropInput,
+    corrections: [],
+  });
+
+  const malformedQuotesSchema = schemaOf(z.record(z.string(), z.string()));
+  const malformedQuotesInput = {
+    '"a" and "b"': "1",
+    '""': "2",
+    '"unterminated': "3",
+  };
+  assertEquals(coerceArgs(malformedQuotesSchema, malformedQuotesInput), {
+    args: malformedQuotesInput,
+    corrections: [],
+  });
 });
