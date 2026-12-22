@@ -1227,8 +1227,22 @@ const toolNotFoundMessage = (
 ): string => {
   const names = actions.map((a) => a.name);
   const skillNames = skills.map((s) => s.name);
-  const suggestion = closestName(name, [...names, ...skillNames]);
-  const suggestionText = suggestion ? ` Did you mean "${suggestion}"?` : "";
+  let suggestionText = "";
+  if (skillNames.includes(name)) {
+    suggestionText =
+      ` "${name}" is a skill, not a tool — call ${learnSkillToolName}({ skillName: "${name}" }) first, then call its tools via ${runCommandToolName}.`;
+  } else {
+    const suggestion = closestName(name, [...names, ...skillNames]);
+    if (
+      suggestion && !names.includes(suggestion) &&
+      skillNames.includes(suggestion)
+    ) {
+      suggestionText =
+        ` Did you mean skill "${suggestion}"? Call ${learnSkillToolName}({ skillName: "${suggestion}" }) first, then call its tools via ${runCommandToolName}.`;
+    } else if (suggestion) {
+      suggestionText = ` Did you mean "${suggestion}"?`;
+    }
+  }
   const list = nonempty(names) ? names.join(", ") : "(none registered)";
   const skillsText = nonempty(skillNames)
     ? ` Available skills (load with ${learnSkillToolName}): ${

@@ -717,3 +717,18 @@ Deno.test(
     );
   },
 );
+
+Deno.test("calling an unloaded skill name directly explains to call learn_skill instead of circular Did you mean", async () => {
+  const skillTools = createSkillTools([todoSkill]);
+  const out = await callToResult(skillTools, [todoSkill])({
+    name: "todo",
+    args: { query: "test" },
+    id: "call-skill-name",
+  });
+  if (!out) throw new Error("expected a result");
+  assertEquals(out.result.startsWith(`Tool "todo" not found.`), true);
+  assertEquals(out.result.includes(`Did you mean "todo"`), false);
+  assertEquals(out.result.includes(`"todo" is a skill, not a tool`), true);
+  assertEquals(out.result.includes(`learn_skill({ skillName: "todo" })`), true);
+  assertEquals(out.result.includes(runCommandToolName), true);
+});
