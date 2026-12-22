@@ -31,7 +31,6 @@ import {
   overrideTime,
   projectHistoryToModelContext,
   setThinkingLevelToolName,
-  stalePlainThoughtRetentionMs,
   waitAllPreModelDecisions,
 } from "../src/agent.ts";
 import { agentDeps } from "../test_helpers.ts";
@@ -817,10 +816,10 @@ Deno.test(
 );
 
 Deno.test(
-  "digestStalePlainThought freezes to activeTurnStartedAt so thoughts crossing 30m mid-turn never mutate",
+  "plain own_thoughts crossing 30m mid-turn never mutate in model context",
   async () => {
     const turnStart = 1_700_000_000_000;
-    const thoughtTs = turnStart - stalePlainThoughtRetentionMs + 5_000;
+    const thoughtTs = turnStart - 30 * 60 * 1000 + 5_000;
     const fullNote = "Important platform context. ".repeat(15);
     const history: HistoryEvent[] = [
       {

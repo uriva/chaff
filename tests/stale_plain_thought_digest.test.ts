@@ -25,7 +25,7 @@ const stalePlainThought = (
   timestamp: Date.now() - ageMs,
 });
 
-Deno.test("stale platform notifications fold to one-line digests in model context", async () => {
+Deno.test("older platform notifications keep full text in model context until regular compaction", async () => {
   let captured: HistoryEvent[] = [];
   const fakeCallModel = (events: HistoryEvent[]) => {
     captured = events;
@@ -56,18 +56,21 @@ Deno.test("stale platform notifications fold to one-line digests in model contex
   })();
 
   const thoughts = captured.filter((e) => e.type === "own_thought");
-  const digests = thoughts.filter((e) =>
-    e.text.startsWith("[Earlier platform notification (")
-  );
-  assertEquals(digests.length, 2);
-  for (const d of digests) {
-    assert(d.text.length < 200, `digest too long: ${d.text.length}`);
-    assert(!d.text.includes("consider carefully whether"));
-  }
   assertEquals(
     thoughts.some((e) => e.text === proactiveNote(86)),
-    false,
-    "stale note must not survive verbatim",
+    true,
+    "older platform notification must survive verbatim until compaction",
+  );
+  assertEquals(
+    thoughts.some((e) => e.text === proactiveNote(88)),
+    true,
+    "older platform notification must survive verbatim until compaction",
+  );
+  assert(
+    !thoughts.some((e) =>
+      e.text.startsWith("[Earlier platform notification (")
+    ),
+    "platform notifications must not be folded to truncated digests",
   );
 });
 
