@@ -693,10 +693,14 @@ const isInternalScriptHelper = (name: string): boolean =>
 
 export const maxAudioTools = 65;
 const primaryToolsFirstPassCap = 4;
-const maxAudioHistoryTurns = 12;
-const maxAudioHistoryTurnChars = 300;
-const maxAudioHistorySummaryChars = 800;
-const maxAudioHistoryTotalChars = 2500;
+const maxAudioHistoryTurns = 30;
+const maxAudioHistoryEntryChars = 2000;
+const maxAudioHistoryTotalChars = 12_000;
+
+const clipAudioHistoryText = (text: string) =>
+  text.length > maxAudioHistoryEntryChars
+    ? `${text.slice(0, maxAudioHistoryEntryChars)}...`
+    : text;
 
 const formatAudioHistoryEntry = (event: HistoryEvent): string | null => {
   if (
@@ -706,31 +710,42 @@ const formatAudioHistoryEntry = (event: HistoryEvent): string | null => {
     const text = event.text.trim();
     return !text || text === "Calling"
       ? null
-      : `User (${event.name}): ${text.slice(0, maxAudioHistoryTurnChars)}`;
+      : `User (${event.name}): ${clipAudioHistoryText(text)}`;
   }
   if (event.type === "own_utterance") {
     const text = event.text.replace(/<[^>]+>/g, "").trim();
     return text && !isNoResponseText(text)
-      ? `Assistant: ${text.slice(0, maxAudioHistoryTurnChars)}`
+      ? `Assistant: ${clipAudioHistoryText(text)}`
       : null;
+  }
+  if (event.type === "own_thought") {
+    const text = event.text.trim();
+    return text ? `[Internal note]: ${clipAudioHistoryText(text)}` : null;
+  }
+  if (event.type === "external_event") {
+    const text = event.text.trim();
+    return text ? `[External event]: ${clipAudioHistoryText(text)}` : null;
+  }
+  if (event.type === "tool_call") {
+    return `[Tool call ${event.name}]: ${
+      clipAudioHistoryText(JSON.stringify(event.parameters ?? {}))
+    }`;
+  }
+  if (event.type === "tool_result") {
+    const text = event.result.trim();
+    return text ? `[Tool result]: ${clipAudioHistoryText(text)}` : null;
   }
   return null;
 };
 
 export const formatAudioHistoryContext = (history: HistoryEvent[]): string => {
-  const latestSummary = history
-    .filter((e): e is Extract<HistoryEvent, { type: "own_thought" }> =>
-      e.type === "own_thought" && e.text.startsWith("[This summary covers")
-    )
-    .at(-1)?.text.slice(0, maxAudioHistorySummaryChars);
   const recentTurns = history
     .map(formatAudioHistoryEntry)
     .filter((line): line is string => Boolean(line))
+    .filter((line, i, arr) => i === 0 || line !== arr[i - 1])
     .slice(-maxAudioHistoryTurns);
-  if (!latestSummary && recentTurns.length === 0) return "";
-  const body = [...(latestSummary ? [latestSummary] : []), ...recentTurns]
-    .join("\n")
-    .slice(-maxAudioHistoryTotalChars);
+  if (recentTurns.length === 0) return "";
+  const body = recentTurns.join("\n").slice(-maxAudioHistoryTotalChars);
   return `\n\nRecent conversation history with this user (this is an ongoing conversation, NOT a first interaction):\n${body}`;
 };
 

@@ -13,6 +13,7 @@ import {
 } from "../mod.ts";
 import {
   collectAllAudioTools,
+  formatAudioHistoryContext,
   formatAudioSkillsPrompt,
   injectCreateAudioSession,
   sanitizeAudioSystemPrompt,
@@ -786,5 +787,93 @@ Deno.test(
         "Continuing the call normally.",
       ]);
     }
+  },
+);
+
+Deno.test(
+  "formatAudioHistoryContext preserves own_thought, external_event, and tool context without truncating proactive tasks",
+  () => {
+    const taskPrompt =
+      "PROACTIVE TASK: You have a task to complete: Call the conference team on behalf of Jordan to ask about volunteering at the summit next week, confirm whether the email sent on Dec 20 arrived, share availability for both days (registration, speaker support, setup), and ask about discounted tickets if volunteer spots are full. Leave callback number 555-0199.";
+    const history: HistoryEvent[] = [
+      {
+        type: "own_thought",
+        isOwn: true,
+        id: "t1",
+        timestamp: 1000,
+        text: taskPrompt,
+      },
+      {
+        type: "participant_utterance",
+        isOwn: false,
+        id: "p1",
+        timestamp: 2000,
+        name: "+15550100",
+        text: "Calling",
+      },
+      {
+        type: "own_utterance",
+        isOwn: true,
+        id: "a1",
+        timestamp: 3000,
+        text: "Hello, calling on behalf of Jordan.",
+      },
+      {
+        type: "own_thought",
+        isOwn: true,
+        id: "t2",
+        timestamp: 4000,
+        text: taskPrompt,
+      },
+      {
+        type: "external_event",
+        isOwn: false,
+        id: "e1",
+        timestamp: 5000,
+        text: "Outbound call ended with no-answer.",
+      },
+      {
+        type: "tool_call",
+        isOwn: true,
+        id: "tc1",
+        timestamp: 6000,
+        name: "lookup_ticket",
+        parameters: { id: "42" },
+      },
+      {
+        type: "tool_result",
+        isOwn: true,
+        id: "tr1",
+        timestamp: 7000,
+        toolCallId: "tc1",
+        result: "Volunteer waitlist is open.",
+      },
+    ];
+
+    const formatted = formatAudioHistoryContext(history);
+    assert(
+      formatted.includes("volunteering at the summit next week"),
+      `Expected proactive task own_thought in audio history, got:\n${formatted}`,
+    );
+    assert(
+      formatted.includes("555-0199"),
+      `Expected full proactive task (>300 chars) preserved, got:\n${formatted}`,
+    );
+    assert(
+      formatted.includes("Outbound call ended with no-answer."),
+      `Expected external_event in audio history, got:\n${formatted}`,
+    );
+    assert(
+      formatted.includes("lookup_ticket"),
+      `Expected tool_call in audio history, got:\n${formatted}`,
+    );
+    assert(
+      formatted.includes("Volunteer waitlist is open."),
+      `Expected tool_result in audio history, got:\n${formatted}`,
+    );
+    assert(
+      !formatted.includes("User (+15550100): Calling"),
+      "Should still skip bare Calling placeholder",
+    );
   },
 );
