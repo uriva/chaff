@@ -1195,3 +1195,199 @@ Deno.test(
     assertEquals(forwardedContent, exactFile);
   },
 );
+
+Deno.test(
+  "spilled pretty-printed JSON tool output preserves valid JSON without collapsing repeated lines",
+  async () => {
+    const store = new Map<string, string>();
+    const scratchPad = makeScratchPad(store, 600);
+
+    const payload = JSON.stringify(
+      {
+        successful: true,
+        data: {
+          rows: Array.from({ length: 25 }, (_, i) => [
+            `item-${i + 1}`,
+            "",
+            "",
+            "",
+            "",
+          ]),
+        },
+      },
+      null,
+      2,
+    );
+
+    const fetchJsonTool = {
+      name: "fetch_table_json",
+      description: "Fetch table rows as JSON",
+      parameters: z.object({}),
+      handler: () => Promise.resolve(payload),
+    };
+
+    let forwardedContent = "";
+    const consumeTool = {
+      name: "consume_table",
+      description: "Consume table JSON",
+      parameters: z.object({ content: z.string() }),
+      handler: ({ content }: { content: string }) => {
+        forwardedContent = content;
+        return Promise.resolve("consumed");
+      },
+    };
+
+    let callCount = 0;
+    let spilledResult = "";
+    const mockHistory: HistoryEvent[] = [
+      participantUtteranceTurn({ name: "user", text: "Fetch and forward" }),
+    ];
+
+    await injectCallModel((events) => {
+      callCount++;
+      if (callCount === 1) {
+        return Promise.resolve([{
+          type: "tool_call" as const,
+          isOwn: true as const,
+          name: "fetch_table_json",
+          parameters: {},
+          id: "call-json-spill",
+          timestamp: Date.now(),
+        }]);
+      }
+      if (callCount === 2) {
+        const res = events.find((e) =>
+          e.type === "tool_result" && e.toolCallId === "call-json-spill"
+        ) as Extract<HistoryEvent, { type: "tool_result" }> | undefined;
+        spilledResult = res?.result ?? "";
+        return Promise.resolve([{
+          type: "tool_call" as const,
+          isOwn: true as const,
+          name: "consume_table",
+          parameters: { content: "SCRATCH:call-json-spill" },
+          id: "call-consume-json",
+          timestamp: Date.now(),
+        }]);
+      }
+      return Promise.resolve([{
+        type: "own_utterance" as const,
+        isOwn: true as const,
+        text: "Done.",
+        id: "done-json-spill",
+        timestamp: Date.now(),
+      }]);
+    })(async () => {
+      await agentDeps(mockHistory)(runAgent)({
+        provider: "moonshot",
+        maxIterations: 5,
+        prompt: "Fetch and forward.",
+        timezoneIANA: "UTC",
+        tools: [fetchJsonTool, consumeTool],
+        toolOutputScratchPad: scratchPad,
+      });
+    })();
+
+    const stored = store.get("call-json-spill") ?? "";
+    assertEquals(stored, payload);
+    assertEquals(forwardedContent, payload);
+    assertEquals(JSON.parse(stored), JSON.parse(payload));
+    assertEquals(JSON.parse(forwardedContent), JSON.parse(payload));
+    assert(
+      !stored.includes("(repeated"),
+      "Stored JSON scratch content must not inject repeated markers",
+    );
+    assert(
+      !spilledResult.includes("(repeated"),
+      "Spilled JSON preview must not inject repeated markers",
+    );
+  },
+);
+
+Deno.test(
+  "spilled multiline non-JSON output preserves exact raw repeated lines in scratch pad",
+  async () => {
+    const store = new Map<string, string>();
+    const scratchPad = makeScratchPad(store, 600);
+
+    const csvOutput = [
+      "id,status,note",
+      ...Array.from(
+        { length: 20 },
+        (_, i) => `header-${i + 1},active,distinct-record-description-value`,
+      ),
+      ...Array.from({ length: 40 }, () => "row,pending,unchanged"),
+      "end,done,final",
+    ].join("\n");
+
+    const exportCsvTool = {
+      name: "export_csv",
+      description: "Export rows as CSV",
+      parameters: z.object({}),
+      handler: () => Promise.resolve(csvOutput),
+    };
+
+    let forwardedContent = "";
+    const consumeTool = {
+      name: "consume_csv",
+      description: "Consume CSV rows",
+      parameters: z.object({ content: z.string() }),
+      handler: ({ content }: { content: string }) => {
+        forwardedContent = content;
+        return Promise.resolve("consumed");
+      },
+    };
+
+    let callCount = 0;
+    const mockHistory: HistoryEvent[] = [
+      participantUtteranceTurn({ name: "user", text: "Export and forward" }),
+    ];
+
+    await injectCallModel(() => {
+      callCount++;
+      if (callCount === 1) {
+        return Promise.resolve([{
+          type: "tool_call" as const,
+          isOwn: true as const,
+          name: "export_csv",
+          parameters: {},
+          id: "call-csv-spill",
+          timestamp: Date.now(),
+        }]);
+      }
+      if (callCount === 2) {
+        return Promise.resolve([{
+          type: "tool_call" as const,
+          isOwn: true as const,
+          name: "consume_csv",
+          parameters: { content: "SCRATCH:call-csv-spill" },
+          id: "call-consume-csv",
+          timestamp: Date.now(),
+        }]);
+      }
+      return Promise.resolve([{
+        type: "own_utterance" as const,
+        isOwn: true as const,
+        text: "Done.",
+        id: "done-csv-spill",
+        timestamp: Date.now(),
+      }]);
+    })(async () => {
+      await agentDeps(mockHistory)(runAgent)({
+        provider: "moonshot",
+        maxIterations: 5,
+        prompt: "Export and forward.",
+        timezoneIANA: "UTC",
+        tools: [exportCsvTool, consumeTool],
+        toolOutputScratchPad: scratchPad,
+      });
+    })();
+
+    const stored = store.get("call-csv-spill") ?? "";
+    assertEquals(stored, csvOutput);
+    assertEquals(forwardedContent, csvOutput);
+    assert(
+      !stored.includes("(repeated"),
+      "Stored CSV scratch content must not inject repeated markers",
+    );
+  },
+);

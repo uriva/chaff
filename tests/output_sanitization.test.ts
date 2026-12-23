@@ -57,6 +57,36 @@ Deno.test("global tool output sanitization - resolves carriage returns and colla
   );
 });
 
+Deno.test("global tool output sanitization - preserves valid pretty-printed JSON with repeated lines", async () => {
+  const payload = JSON.stringify(
+    {
+      rows: [
+        ["a", "", "", ""],
+        ["b", null, null, null],
+      ],
+    },
+    null,
+    2,
+  );
+  const jsonTool = {
+    name: "fetch_json",
+    description: "test",
+    parameters: z.object({}),
+    handler: () => Promise.resolve(payload),
+  };
+
+  const resolver = callToResult([jsonTool]);
+  const res = await resolver({
+    name: "fetch_json",
+    args: {},
+    id: "call-json",
+  });
+
+  assertEquals(res?.toolCallId, "call-json");
+  assertEquals(res?.result, payload);
+  assertEquals(JSON.parse(res?.result ?? ""), JSON.parse(payload));
+});
+
 Deno.test("global tool output sanitization - preserves lines sharing a common prefix without collapsing", async () => {
   const documentTool = {
     name: "inspect_file",
