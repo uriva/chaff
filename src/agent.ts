@@ -11,7 +11,6 @@ import {
   pipe,
   sequentialMap,
   sum,
-  timeit,
 } from "gamla";
 import { z, type ZodType } from "zod/v4";
 import {
@@ -944,17 +943,42 @@ const toolNotFoundInjection: Injection<
 export const injectToolNotFound = toolNotFoundInjection.inject;
 const reportToolNotFound = toolNotFoundInjection.access;
 
+export type ModelCallMeta = {
+  model?: string;
+  attempts?: number;
+  retryCount?: number;
+  fallbackUsed?: boolean;
+  lastAttemptMs?: number;
+};
+
 const debugHistory: Injection<
   (inp: HistoryEvent[]) => void | Promise<void>
 > = makeDebugLogger<HistoryEvent[]>();
 const debugTimeElapsedMs: Injection<
-  (inp: number) => void | Promise<void>
-> = makeDebugLogger<number>();
+  (elapsedMs: number, meta?: ModelCallMeta) => void | Promise<void>
+> = context((_elapsedMs: number, _meta?: ModelCallMeta) => {});
+const modelCallMetaSink: Injection<(meta: ModelCallMeta) => void> = context(
+  (_meta: ModelCallMeta) => {},
+);
 
 export const injectTimerMs = debugTimeElapsedMs.inject;
 const reportTimeElapsedMs = debugTimeElapsedMs.access;
+export const reportModelCallMeta = modelCallMetaSink.access;
 export const injectDebugHistory = debugHistory.inject;
 const reportHistoryForDebug = debugHistory.access;
+
+const timedCallModel = async (
+  invokeModel: (history: HistoryEvent[]) => Promise<HistoryEvent[]>,
+  normalizedHistory: HistoryEvent[],
+): Promise<HistoryEvent[]> => {
+  const state: { meta?: ModelCallMeta } = {};
+  const start = Date.now();
+  const result = await modelCallMetaSink.inject((meta) => {
+    state.meta = meta;
+  })(invokeModel)(normalizedHistory);
+  await reportTimeElapsedMs(Date.now() - start, state.meta);
+  return result;
+};
 
 const modelOutput: Injection<(event: HistoryEvent) => Promise<void>> = context(
   (_event: HistoryEvent): Promise<void> => {
@@ -5454,7 +5478,8 @@ export const runAbstractAgent = (
           `[agent-iter] iter=${c} histLen=${history.length} ephLen=${ephemeralHistory.length} normLen=${normalizedHistory.length}`,
         );
         await reportHistoryForDebug(normalizedHistory);
-        const modelResponsePromise = timeit(reportTimeElapsedMs, callModel)(
+        const modelResponsePromise = timedCallModel(
+          callModel,
           normalizedHistory,
         );
         Promise.resolve()

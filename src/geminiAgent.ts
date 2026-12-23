@@ -57,6 +57,7 @@ import {
   ownUtteranceTurnWithMetadata,
   type ParticipantEditMessage,
   type ParticipantUtterance,
+  reportModelCallMeta,
   safetyWarningText,
   systemInstructionTail,
   thinkingTokenExhaustionWarningText,
@@ -114,6 +115,23 @@ const geminiError: Injection<
 > = context((_1: Error, _2: GenerateContentParameters) => {});
 
 export const injectGeminiErrorLogger = geminiError.inject;
+
+export type GeminiRetryEvent = {
+  model: string;
+  attempt: number;
+  elapsedMs: number;
+  isFallback: boolean;
+  isTimeout: boolean;
+  status?: number;
+  errorName: string;
+  errorMessage: string;
+};
+
+const geminiRetryLogger: Injection<(event: GeminiRetryEvent) => void> = context(
+  (_event: GeminiRetryEvent) => {},
+);
+
+export const injectGeminiRetryLogger = geminiRetryLogger.inject;
 
 const promptBlocked: Injection<
   (_1: string, _2: GenerateContentParameters) => void
@@ -931,19 +949,53 @@ const rawCallGemini = async (
   });
 };
 
-const callGeminiWithRetry = conditionalRetryExponential(isRetryableError)(
-  1000,
-  16000,
-  5,
-  withTimeout(rawCallGemini),
-);
+type GeminiAttemptState = {
+  attempts: number;
+  lastAttemptMs: number;
+  model: string;
+  fallbackUsed: boolean;
+};
 
-const fallbackModelRetry = conditionalRetryExponential(isRetryableError)(
-  1000,
-  16000,
-  4,
-  withTimeout(rawCallGemini),
-);
+const willRetryOrFallback = (error: unknown): boolean =>
+  isRetryableError(error) ||
+  isSyntheticTimeoutError(error) ||
+  isInvalidArgumentError(normalizeError(error));
+
+const timedRawCallGemini = withTimeout(rawCallGemini);
+
+const trackGeminiAttempt = (
+  state: GeminiAttemptState,
+  isFallback: boolean,
+) =>
+async (
+  args: { req: GenerateContentParameters; disableStreaming?: boolean },
+): Promise<GeminiOutput> => {
+  state.attempts += 1;
+  const attempt = state.attempts;
+  const startedAt = Date.now();
+  try {
+    const output = await timedRawCallGemini(args);
+    state.lastAttemptMs = Date.now() - startedAt;
+    state.model = args.req.model;
+    state.fallbackUsed = isFallback;
+    return output;
+  } catch (error) {
+    if (!isRunAbortedError(error) && willRetryOrFallback(error)) {
+      const { status, name, message } = errorDetails(error);
+      geminiRetryLogger.access({
+        model: args.req.model,
+        attempt,
+        elapsedMs: Date.now() - startedAt,
+        isFallback,
+        isTimeout: isSyntheticTimeoutError(error),
+        ...(typeof status === "number" ? { status } : {}),
+        errorName: name,
+        errorMessage: message,
+      });
+    }
+    throw error;
+  }
+};
 
 const isModelInTimeoutCooldown = (model: string): boolean => {
   const until = geminiModelTimeoutCooldownUntil.get(model);
@@ -953,46 +1005,75 @@ const isModelInTimeoutCooldown = (model: string): boolean => {
   return false;
 };
 
-const callGemini = (
+const callGemini = async (
   req: GenerateContentParameters,
   disableStreaming?: boolean,
 ): Promise<GeminiOutput> => {
   const alternate = alternateGeminiModelVersion(req.model);
+  const state: GeminiAttemptState = {
+    attempts: 0,
+    lastAttemptMs: 0,
+    model: req.model,
+    fallbackUsed: false,
+  };
+  const runPrimary = conditionalRetryExponential(isRetryableError)(
+    1000,
+    16000,
+    5,
+    trackGeminiAttempt(state, false),
+  );
+  const runFallback = conditionalRetryExponential(isRetryableError)(
+    1000,
+    16000,
+    4,
+    trackGeminiAttempt(state, true),
+  );
+  const finish = (output: GeminiOutput): GeminiOutput => {
+    reportModelCallMeta({
+      model: state.model,
+      attempts: state.attempts,
+      retryCount: Math.max(0, state.attempts - 1),
+      fallbackUsed: state.fallbackUsed,
+      lastAttemptMs: state.lastAttemptMs,
+    });
+    return output;
+  };
   if (alternate !== req.model && isModelInTimeoutCooldown(req.model)) {
     console.warn(
       `[gemini-step] model=${req.model} in timeout cooldown; routing directly to fallback=${alternate}`,
     );
-    return fallbackModelRetry({
-      req: { ...req, model: alternate },
-      disableStreaming,
-    });
+    return finish(
+      await runFallback({
+        req: { ...req, model: alternate },
+        disableStreaming,
+      }),
+    );
   }
-  return callGeminiWithRetry({ req, disableStreaming }).catch(
-    (err: unknown) => {
-      if (isRunAbortedError(err)) throw err;
-      // INVALID_ARGUMENT is nominally a client error, but Gemini intermittently
-      // rejects valid requests with it during serving incidents — one attempt on
-      // the alternate model recovers those runs; a genuinely malformed request
-      // just 400s once more and propagates.
-      if (
-        !isRetryableError(err) && !isSyntheticTimeoutError(err) &&
-        !isInvalidArgumentError(normalizeError(err))
-      ) throw err;
-      if (isSyntheticTimeoutError(err) && alternate !== req.model) {
-        geminiModelTimeoutCooldownUntil.set(
-          req.model,
-          generateTimestamp() + modelTimeoutCooldownMs.access(),
-        );
-      }
-      return fallbackModelRetry({
+  try {
+    return finish(await runPrimary({ req, disableStreaming }));
+  } catch (err: unknown) {
+    if (isRunAbortedError(err)) throw err;
+    // INVALID_ARGUMENT is nominally a client error, but Gemini intermittently
+    // rejects valid requests with it during serving incidents — one attempt on
+    // the alternate model recovers those runs; a genuinely malformed request
+    // just 400s once more and propagates.
+    if (!willRetryOrFallback(err)) throw err;
+    if (isSyntheticTimeoutError(err) && alternate !== req.model) {
+      geminiModelTimeoutCooldownUntil.set(
+        req.model,
+        generateTimestamp() + modelTimeoutCooldownMs.access(),
+      );
+    }
+    return finish(
+      await runFallback({
         req: {
           ...req,
           model: alternate,
         },
         disableStreaming,
-      });
-    },
-  );
+      }),
+    );
+  }
 };
 
 const actionToTool = ({ name, description, parameters }: Tool<ZodType>) => ({
