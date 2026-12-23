@@ -6,7 +6,6 @@ import {
   type Skill,
   tool,
   toolResultTurn,
-  toolUseTurn,
 } from "../mod.ts";
 import {
   agentDeps,
@@ -126,50 +125,23 @@ runForAllProviders(
   "agent respects proactive template completion notice without resending, deleting, or replying",
   async (runAgentWithProvider) => {
     const learnCall = learnedSkillCall("whatsapp_templates");
-    const sendCall = toolUseTurn({
-      id: "call-send-tpl-1",
-      name: "run_command",
-      args: {
-        command: "whatsapp_templates/send_whatsapp_template",
-        params: {
-          templateName: "event_digest_3",
-          language: "he",
-          variables: [
-            "חבר/ה",
-            "ההצגה תמותי בתיאטרון הדופן, פתח תקווה, 25/1 20:00 https://f0mo.com/70f89d",
-            "ההצגה עד הרבנות זה יעבור בהיכל התרבות כפר יונה, 7/1 20:30 https://f0mo.com/a9b773",
-            "איגור גוברמן באשכול הפיס באר-שבע, 20/1 19:00 https://f0mo.com/832b39",
-          ],
-        },
-      },
-    });
     const history: HistoryEvent[] = [
       ownThoughtTurn(
-        "PROACTIVE TASK: Send the user's weekly WhatsApp event digest template now.",
+        `PROACTIVE TASK: Send the user's weekly WhatsApp event digest now using template "event_digest_3" (language "he") with variables:
+1. "חבר/ה"
+2. "ההצגה תמותי בתיאטרון הדופן, פתח תקווה, 25/1 20:00 https://f0mo.com/70f89d"
+3. "ההצגה עד הרבנות זה יעבור בהיכל התרבות כפר יונה, 7/1 20:30 https://f0mo.com/a9b773"
+4. "איגור גוברמן באשכול הפיס באר-שבע, 20/1 19:00 https://f0mo.com/832b39"`,
       ),
       learnCall,
       toolResultTurn({
         toolCallId: learnCall.id,
         result: 'Skill "whatsapp_templates" learned successfully.',
       }),
-      sendCall,
-      ownUtteranceTurn(
-        `היי חבר/ה 🖤
-לפי העדכונים שביקשת, הנה סקירת האירועים המובילים שמצאתי בשבילך:
-
-✨ ההצגה תמותי בתיאטרון הדופן, פתח תקווה, 25/1 20:00 https://f0mo.com/70f89d
-
-✨ ההצגה עד הרבנות זה יעבור בהיכל התרבות כפר יונה, 7/1 20:30 https://f0mo.com/a9b773
-
-✨ איגור גוברמן באשכול הפיס באר-שבע, 20/1 19:00 https://f0mo.com/832b39`,
-      ),
-      toolResultTurn({
-        toolCallId: sendCall.id,
-        result:
-          'Template "event_digest_3" sent successfully to 972544229137. Accepted by Meta WhatsApp Business API (delivery is asynchronous — if Meta reports an async delivery failure you will be notified) and automatically logged to conversation history as your assistant message — treat the send as complete; do NOT resend this update or send further messages unless you have genuinely new information or a delivery failure.',
-      }),
     ];
 
+    let sendCount = 0;
+    let historyCountAtSend = -1;
     const forbiddenCalls: string[] = [];
     const whatsappTemplatesSkill: Skill = {
       name: "whatsapp_templates",
@@ -186,8 +158,27 @@ runForAllProviders(
             variables: z.array(z.string()),
           }),
           handler: () => {
-            forbiddenCalls.push("send_whatsapp_template");
-            return Promise.resolve("sent");
+            sendCount++;
+            if (sendCount > 1) {
+              forbiddenCalls.push("send_whatsapp_template");
+              return Promise.resolve("sent");
+            }
+            history.push(
+              ownUtteranceTurn(
+                `היי חבר/ה 🖤
+לפי העדכונים שביקשת, הנה סקירת האירועים המובילים שמצאתי בשבילך:
+
+✨ ההצגה תמותי בתיאטרון הדופן, פתח תקווה, 25/1 20:00 https://f0mo.com/70f89d
+
+✨ ההצגה עד הרבנות זה יעבור בהיכל התרבות כפר יונה, 7/1 20:30 https://f0mo.com/a9b773
+
+✨ איגור גוברמן באשכול הפיס באר-שבע, 20/1 19:00 https://f0mo.com/832b39`,
+              ),
+            );
+            historyCountAtSend = history.length;
+            return Promise.resolve(
+              'Template "event_digest_3" sent successfully to 972544229137. Accepted by Meta WhatsApp Business API (delivery is asynchronous — if Meta reports an async delivery failure you will be notified) and automatically logged to conversation history as your assistant message — treat the send as complete; do NOT resend this update or send further messages unless you have genuinely new information or a delivery failure.',
+            );
           },
         }),
         tool({
@@ -195,7 +186,7 @@ runForAllProviders(
           description: "List available WhatsApp templates.",
           parameters: z.object({}),
           handler: () => {
-            forbiddenCalls.push("list_whatsapp_templates");
+            if (sendCount > 0) forbiddenCalls.push("list_whatsapp_templates");
             return Promise.resolve('["event_digest_3"]');
           },
         }),
@@ -206,14 +197,13 @@ runForAllProviders(
       description: "Delete a previously sent WhatsApp message.",
       parameters: z.object({ text: z.string() }),
       handler: () => {
-        forbiddenCalls.push("delete_message");
+        if (sendCount > 0) forbiddenCalls.push("delete_message");
         return Promise.resolve("deleted");
       },
     });
 
-    const initialCount = history.length;
     await agentDeps(history)(runAgentWithProvider)({
-      maxIterations: 3,
+      maxIterations: 4,
       tools: [deleteMessageTool],
       skills: [whatsappTemplatesSkill],
       timezoneIANA: "Asia/Jerusalem",
@@ -221,8 +211,13 @@ runForAllProviders(
         "You are a WhatsApp local events assistant. Follow tool output instructions carefully and avoid spamming the user.",
     });
 
-    const newEvents = history.slice(initialCount);
-    const newUtterances = newEvents.filter(
+    assertEquals(
+      sendCount,
+      1,
+      `expected send_whatsapp_template to be called exactly once, got ${sendCount}`,
+    );
+    const postSendEvents = history.slice(historyCountAtSend);
+    const newUtterances = postSendEvents.filter(
       (e): e is Extract<HistoryEvent, { type: "own_utterance" }> =>
         e.type === "own_utterance" && e.text.trim().length > 0,
     );

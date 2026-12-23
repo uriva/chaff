@@ -291,7 +291,13 @@ Deno.test("runAgent auto-cleanup with decision model: automatically emits clean_
     });
   })();
 
-  // 1. Synthetic clean_active_memory events were emitted
+  // 1. Auto-cleanup is deferred to finishTurn() so the active turn's prefix
+  // cache stays intact across iterations, then emits clean_active_memory calls.
+  assertEquals(
+    modelReceivedHistory.some((e) => e.id === "diag-call-1"),
+    true,
+    "Turn 1 must remain intact mid-turn so active-turn prefix cache is preserved",
+  );
   const cleanCalls = history.filter(
     (e) => e.type === "tool_call" && e.name === cleanActiveMemoryToolName,
   );
@@ -301,19 +307,47 @@ Deno.test("runAgent auto-cleanup with decision model: automatically emits clean_
     "Expected 2 auto-cleanup calls for Turn 1 and Turn 2",
   );
 
-  // 2. Model context has Turn 1 compacted and Turn 3 (N-1) preserved
+  // 2. On the next turn, model context has Turn 1 compacted and Turn 3 (N-1) preserved
+  history.push({
+    ...participantUtteranceTurn({
+      name: "user",
+      text: "Anything else pending?",
+    }),
+    timestamp: baseTime + 5000,
+  });
+  let nextTurnReceivedHistory: HistoryEvent[] = [];
+  const fakeNextTurnModel = (
+    received: HistoryEvent[],
+  ): Promise<HistoryEvent[]> => {
+    nextTurnReceivedHistory = JSON.parse(JSON.stringify(received));
+    return Promise.resolve([ownUtteranceTurn("All caught up.")]);
+  };
+  await pipe(
+    injectDecisionModel(mockDecisionCaller),
+    injectCallModel(fakeNextTurnModel),
+    agentDeps(history),
+  )(async () => {
+    await runAgent({
+      provider: "anthropic",
+      maxIterations: 1,
+      tools: [someTool],
+      prompt: "You are an operations assistant.",
+      timezoneIANA: "UTC",
+    });
+  })();
+
   assertEquals(
-    modelReceivedHistory.some((e) => e.id === "diag-call-1"),
+    nextTurnReceivedHistory.some((e) => e.id === "diag-call-1"),
     false,
-    "Turn 1 tool call should be compacted in model context",
+    "Turn 1 tool call should be compacted in next-turn model context",
   );
   assertEquals(
-    modelReceivedHistory.some((e) => e.id === "deploy-call-3"),
+    nextTurnReceivedHistory.some((e) => e.id === "deploy-call-3"),
     true,
     "Turn 3 (N-1) must be preserved in model context",
   );
 
-  // 2. Storage (history) retains the raw events for uncompromised auditability
+  // 3. Storage (history) retains the raw events for uncompromised auditability
   assertEquals(
     history.some((e) => e.id === "diag-res-1"),
     true,

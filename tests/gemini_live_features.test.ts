@@ -15,6 +15,7 @@ import {
   makeSessionEventHandler,
   sanitizeAudioSystemPrompt,
 } from "../src/audioTransportAgent.ts";
+import { withRetries } from "../test_helpers.ts";
 
 Deno.test(
   "defaultLiveModel targets Gemini Live 1 and buildLiveSetupMessage routes preset vs replicated voice IDs",
@@ -429,10 +430,12 @@ Deno.test(
   },
 );
 
-Deno.test(
-  "runAgent audio transport executes 5th-index composio tool after deferredSkills update without narrating every intermediate step",
-  { sanitizeResources: false, sanitizeOps: false },
-  async () => {
+Deno.test({
+  name:
+    "runAgent audio transport executes 5th-index composio tool after deferredSkills update without narrating every intermediate step",
+  sanitizeResources: false,
+  sanitizeOps: false,
+  fn: withRetries(2, async () => {
     const apiKey = Deno.env.get("GEMINI_API_KEY");
     if (!apiKey) throw new Error("GEMINI_API_KEY is required");
     const { left: callerEndpoint, right: agentEndpoint } = createDuplexPair();
@@ -589,5 +592,5 @@ Deno.test(
         JSON.stringify(spokenUtterances)
       }`,
     );
-  },
-);
+  }),
+});

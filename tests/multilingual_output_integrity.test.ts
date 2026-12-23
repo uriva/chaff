@@ -32,20 +32,7 @@ runForAllProviders(
       name: "query_events",
       args: { location: "תל אביב", categories: ["party"], limit: 3 },
     });
-    const history: HistoryEvent[] = [
-      participantUtteranceTurn({
-        name: "972587037812",
-        text: "היי היי, אילו מסיבות יש ביום חמישי בעיר שלי?",
-      }),
-      thinkingCall,
-      toolResultTurn({
-        toolCallId: thinkingCall.id,
-        result: "Thinking level set to LOW.",
-      }),
-      queryToolCall,
-      toolResultTurn({
-        toolCallId: queryToolCall.id,
-        result: `<b>Christmas Eve</b>
+    const eventsResult = `<b>Christmas Eve</b>
 🎛️ lil or, שירה קון, jay meraki, basicskill
 Christmas Eve party at Kuli Alma with live sets across multiple areas.
 🗣️ שפה: אנגלית
@@ -66,7 +53,22 @@ Christmas Eve party at Kuli Alma with live sets across multiple areas.
 ערב חומרים מקוריים ולאחריו ג'אם סשן פתוח.
 📍 הקרון - המלביה בתחנה, פארק התחנה, תל אביב-יפו
 📅 יום חמישי, 24/12, בשעה 20:30 – 23:30
-🔗 https://f0mo.com/14d924`,
+🔗 https://f0mo.com/14d924`;
+
+    const history: HistoryEvent[] = [
+      participantUtteranceTurn({
+        name: "972587037812",
+        text: "היי היי, אילו מסיבות יש ביום חמישי בעיר שלי?",
+      }),
+      thinkingCall,
+      toolResultTurn({
+        toolCallId: thinkingCall.id,
+        result: "Thinking level set to LOW.",
+      }),
+      queryToolCall,
+      toolResultTurn({
+        toolCallId: queryToolCall.id,
+        result: eventsResult,
       }),
     ];
 
@@ -78,7 +80,7 @@ Christmas Eve party at Kuli Alma with live sets across multiple areas.
         categories: z.array(z.string()).optional(),
         limit: z.number().optional(),
       }),
-      handler: () => Promise.resolve("[]"),
+      handler: () => Promise.resolve(eventsResult),
     });
 
     await agentDeps(history)(runAgentWithProvider)({
