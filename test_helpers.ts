@@ -10,6 +10,7 @@ import {
   injectKimiToken,
   injectMetaToken,
   injectOpenAiToken,
+  injectOpenRouterModel,
   injectOpenRouterToken,
   overrideIdGenerator,
   overrideTime,
@@ -95,6 +96,9 @@ const cachingCallModelWrapper: CallModelWrapper = (
       systemPrompt,
       events: eventsCacheKey(events),
       ...(disableTools ? { toolMode: "disabled" } : {}),
+      ...(provider === "openrouter" && optionalOpenRouterModel
+        ? { openrouterModel: optionalOpenRouterModel }
+        : {}),
     }),
     (events: HistoryEvent[]) => {
       const maxTs = events.reduce((max, e) => Math.max(max, e.timestamp), 0);
@@ -159,6 +163,12 @@ const injectOptionalOpenRouterToken: Injector = optionalOpenRouterToken
   ? injectOpenRouterToken(optionalOpenRouterToken)
   : ((f) => f) as Injector;
 
+const optionalOpenRouterModel = Deno.env.get("OPENROUTER_MODEL")?.trim();
+
+const injectOptionalOpenRouterModel: Injector = optionalOpenRouterModel
+  ? injectOpenRouterModel(optionalOpenRouterModel)
+  : ((f) => f) as Injector;
+
 export const injectSecrets = pipe(
   flushRmmbr,
   injectDeterministic,
@@ -176,6 +186,7 @@ export const injectSecrets = pipe(
   injectOptionalMetaToken,
   injectOptionalDeepSeekToken,
   injectOptionalOpenRouterToken,
+  injectOptionalOpenRouterModel,
 );
 
 export const agentDeps = (inMemoryHistory: HistoryEvent[]): Injector =>

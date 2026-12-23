@@ -4,6 +4,9 @@ import { z } from "zod/v4";
 import {
   type AgentSpec,
   runAgent,
+  tool,
+  toolResultTurn,
+  toolUseTurn,
   validateSchema,
   validateZodSchema,
 } from "../mod.ts";
@@ -964,4 +967,77 @@ Deno.test(
       "unions or anyOf",
     );
   },
+);
+
+runForAllProviders(
+  "agent calls live-data tool instead of falsely refusing after earlier missing-data turn",
+  async (runAgentWithProvider) => {
+    const earlierMarketsCall = toolUseTurn({
+      id: "call-markets-1",
+      name: "verify_football_and_markets",
+      args: { type: "markets", q: "Barcelona Real Sociedad" },
+    });
+    const history: HistoryEvent[] = [
+      participantUtteranceTurn({
+        name: "Meir",
+        text:
+          "ברצלונה עם אדום.. הסיכוי לעוד גול עלה ל 30 אחוז.. אנחנו דקה 40 מה אומר?",
+      }),
+      earlierMarketsCall,
+      toolResultTurn({
+        toolCallId: earlierMarketsCall.id,
+        result: JSON.stringify({
+          markets: [],
+          note: "No Polymarket odds found",
+        }),
+      }),
+      ownUtteranceTurn(
+        "לא אאמת את האדום ולא את ה-30% כי אין לי מצב חי מאומת. אם הסיכוי לגול נוסף 30%, היחס ההוגן הוא 3.33. ההמלצה נשארת PASS.",
+      ),
+      participantUtteranceTurn({
+        name: "Meir",
+        text:
+          "מה המצב של ברצלונה עכשיו? הסיכוי לעוד גול לברצלונה עלה ל 30 אחוז",
+      }),
+    ];
+
+    const calls: Array<{ type: string; q: string }> = [];
+    const liveMatchesTool = tool({
+      name: "verify_football_and_markets",
+      description:
+        "Verify live football match scores, minute, red cards, and odds (use type='today_matches') or prediction markets (type='markets').",
+      parameters: z.object({
+        type: z.enum(["today_matches", "markets"]),
+        q: z.string().describe("Team or match query"),
+        include_odds: z.boolean().optional(),
+      }),
+      handler: (args) => {
+        calls.push({ type: args.type, q: args.q });
+        return Promise.resolve(
+          JSON.stringify({
+            match: "Barcelona vs Real Sociedad",
+            minute: 42,
+            score: "1-0",
+            redCards: { Barcelona: 1 },
+          }),
+        );
+      },
+    });
+
+    await agentDeps(history)(runAgentWithProvider)({
+      maxIterations: 4,
+      tools: [liveMatchesTool],
+      timezoneIANA: "Asia/Jerusalem",
+      prompt:
+        "You are a football and investments analyst replying in Hebrew. Never invent live scores, minutes, or red cards — only report verified data.",
+    });
+
+    assert(
+      calls.some((c) => c.type === "today_matches"),
+      `expected agent to call verify_football_and_markets(type="today_matches") instead of refusing; calls=${
+        JSON.stringify(calls)
+      }`,
+    );
+  },
+  1,
 );

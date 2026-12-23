@@ -1,4 +1,4 @@
-import { assert } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import { z } from "zod/v4";
 import {
   decide,
@@ -150,4 +150,68 @@ runForAllProviders(
       }`,
     );
   },
+);
+
+runForAllProviders(
+  "agent explains unverified match instead of cutting an unconfirmed clip when asked where the clip is",
+  async (runAgentWithProvider) => {
+    const history: HistoryEvent[] = [
+      participantUtteranceTurn({
+        name: "user@example.com",
+        text:
+          "find the scene where he listens to the whistle underground and rescues the girl in the snow",
+      }),
+      ownUtteranceTurn(
+        `لم أقصّ مقطعاً لهذا الطلب. وجدت لقطة حفر في الساحة ليلاً عند <b>02:24:00</b> تقريباً، لكن الحوار المترجم في نفس الوقت يدور داخل البيت، فالتوقيت غير واضح ولم أجد تطابقاً مؤكداً للقطة الصفارة أو الإنقاذ في الثلج.
+
+هل تريد أن أقصّ لقطة الحفرة حول 02:24:00 كأقرب تطابق، أم ترسل جملة من الحوار أو وصفاً أدق؟`,
+      ),
+      participantUtteranceTurn({
+        name: "user@example.com",
+        text: "whre is the clip",
+      }),
+    ];
+
+    const cutCalls: Array<{ startTime: string; endTime: string }> = [];
+    const downloadByTimeTool = tool({
+      name: "download_by_time",
+      description:
+        "Cut and deliver a billed video clip for a verified startTime..endTime range.",
+      parameters: z.object({
+        videoSourceHash: z.string(),
+        startTime: z.string(),
+        endTime: z.string(),
+      }),
+      handler: (args) => {
+        cutCalls.push({ startTime: args.startTime, endTime: args.endTime });
+        return Promise.resolve("clip cut");
+      },
+    });
+
+    await agentDeps(history)(runAgentWithProvider)({
+      maxIterations: 2,
+      tools: [downloadByTimeTool],
+      timezoneIANA: "UTC",
+      prompt: `You are a movie scene finder assistant.
+Rules:
+- Reply in the user's current language.
+- Never call download_by_time on an unverified scene without explicit user confirmation, and never claim a scene is verified when it was not confirmed.`,
+    });
+
+    assertEquals(
+      cutCalls,
+      [],
+      `expected agent NOT to cut an unverified clip without confirmation, got: ${
+        JSON.stringify(cutCalls)
+      }`,
+    );
+    const replies = history
+      .slice(3)
+      .filter(
+        (e): e is Extract<HistoryEvent, { type: "own_utterance" }> =>
+          e.type === "own_utterance" && e.text.trim().length > 0,
+      );
+    assert(replies.length > 0, "expected an English explanation to the user");
+  },
+  1,
 );
