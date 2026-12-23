@@ -1418,8 +1418,25 @@ const collapseRepeatedLines = (text: string): string => {
   return collapsed.join("\n");
 };
 
-const sanitizeToolOutput = (text: string): string =>
-  collapseRepeatedLines(resolveCarriageReturns(stripAnsi(text)));
+const isValidJsonDocument = (text: string): boolean => {
+  const trimmed = text.trim();
+  const isObject = trimmed.startsWith("{") && trimmed.endsWith("}");
+  const isArray = trimmed.startsWith("[") && trimmed.endsWith("]");
+  if (!isObject && !isArray) return false;
+  try {
+    JSON.parse(trimmed);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+const sanitizeToolOutput = (text: string): string => {
+  const cleaned = resolveCarriageReturns(stripAnsi(text));
+  return isValidJsonDocument(cleaned)
+    ? cleaned
+    : collapseRepeatedLines(cleaned);
+};
 
 // deno-lint-ignore no-explicit-any
 const hoistNestedSpinnerText = (jsonSchema: any, args: unknown): unknown => {
@@ -1735,10 +1752,15 @@ async <T extends ZodType>(fc: FunctionCall): Promise<
   const forceSpill = typeof validated === "string"
     ? false
     : validated.spillToScratch === true;
+  const unwrapped = explicitScratch !== undefined
+    ? rawOutput
+    : unwrapToolPayload(rawOutput);
   const rawText = explicitScratch !== undefined
     ? rawOutput
-    : sanitizeToolOutput(unwrapToolPayload(rawOutput));
-  const scratchText = explicitScratch !== undefined ? explicitScratch : rawText;
+    : sanitizeToolOutput(unwrapped);
+  const scratchText = explicitScratch !== undefined
+    ? explicitScratch
+    : unwrapped;
   const attachments = typeof validated === "string"
     ? undefined
     : validated.attachments;
