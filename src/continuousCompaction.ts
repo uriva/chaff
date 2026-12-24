@@ -429,7 +429,7 @@ export const compactToolResultsInMemory = async (
         const replacementText = [
           `[Because time has passed, this tool result has been compacted to save space. This is what you remember from this execution:`,
           `Memory TLDR: ${tldr}`,
-          `To refresh your memory on the full, raw output of this tool call, you can always read the scratchpad file by invoking \`read_scratch_file\` with the ID: "${scratchId}" (${lineCount} lines, ${originalResult.length} characters)]`,
+          `To refresh your memory on the full, raw output of this tool call, you can always read the scratchpad file by invoking \`read_scratch_file\` with the ID: "${scratchId}" (${lineCount} lines, ${originalResult.length} characters). NEVER guess, reconstruct, or fabricate verbatim quotes, transcripts, or omitted details from this summary — call \`read_scratch_file\` first if you need exact text.]`,
         ].join("\n\n");
 
         return {
