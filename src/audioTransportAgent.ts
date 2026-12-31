@@ -9,9 +9,12 @@ import {
   type HistoryEvent,
   injectOutputEvent,
   invisibleToolUseInstruction,
+  neutralizeControlPrefixes,
+  orphanToolResultPrefix,
   ownThoughtTurn,
   ownUtteranceTurn,
   participantEditMessageTurn,
+  sanitizeParticipantName,
   type Skill,
   systemNotificationPrefix,
   type Tool,
@@ -710,7 +713,9 @@ const formatAudioHistoryEntry = (event: HistoryEvent): string | null => {
     const text = event.text.trim();
     return !text || text === "Calling"
       ? null
-      : `User (${event.name}): ${clipAudioHistoryText(text)}`;
+      : `User (${sanitizeParticipantName(event.name)}): ${
+        neutralizeControlPrefixes(clipAudioHistoryText(text))
+      }`;
   }
   if (event.type === "own_utterance") {
     const text = event.text.replace(/<[^>]+>/g, "").trim();
@@ -733,7 +738,11 @@ const formatAudioHistoryEntry = (event: HistoryEvent): string | null => {
   }
   if (event.type === "tool_result") {
     const text = event.result.trim();
-    return text ? `[Tool result]: ${clipAudioHistoryText(text)}` : null;
+    return text
+      ? `${orphanToolResultPrefix} ${
+        neutralizeControlPrefixes(clipAudioHistoryText(text))
+      }`
+      : null;
   }
   return null;
 };

@@ -8,6 +8,9 @@ import {
   doNothingEventWithMetadata,
   estimateTokens,
   formatExternalEvent,
+  formatParticipantEditMessage,
+  formatParticipantReaction,
+  formatParticipantUtterance,
   formatSystemNotification,
   generateId,
   getStreamChunk,
@@ -18,6 +21,7 @@ import {
   noResponseTag,
   ownThoughtTurnWithMetadata,
   ownUtteranceTurnWithMetadata,
+  sanitizeUntrustedAttachments,
   systemInstructionTail,
   systemNotificationRegex,
   type Tool,
@@ -355,13 +359,11 @@ async (e: OpenRouterHistoryEvent): Promise<TaggedOpenRouterItem[]> => {
     e.type === "participant_utterance" || e.type === "participant_edit_message"
   ) {
     const text = e.type === "participant_edit_message"
-      ? `${e.name} edited message "${
-        getRefText(e.onMessage).slice(0, 100)
-      }" to: ${e.text}`
-      : e.text
-      ? `${e.name}: ${e.text}`
-      : "";
-    const mediaParts = await attachmentsToOpenRouterParts(e.attachments);
+      ? formatParticipantEditMessage(e.name, getRefText(e.onMessage), e.text)
+      : formatParticipantUtterance(e.name, e.text);
+    const mediaParts = await attachmentsToOpenRouterParts(
+      sanitizeUntrustedAttachments(e.attachments),
+    );
     const content: OpenRouterInputContentPart[] = [
       {
         type: "input_text",
@@ -413,7 +415,8 @@ async (e: OpenRouterHistoryEvent): Promise<TaggedOpenRouterItem[]> => {
 
   if (e.type === "tool_result") {
     const isInspectMedia = isInspectMediaToolResult(eventById, e);
-    const renderableAttachments = (e.attachments ?? []).filter(
+    const safeAttachments = sanitizeUntrustedAttachments(e.attachments);
+    const renderableAttachments = (safeAttachments ?? []).filter(
       isRenderableToolAttachment(isInspectMedia),
     );
     const mediaParts = await attachmentsToOpenRouterParts(
@@ -421,7 +424,7 @@ async (e: OpenRouterHistoryEvent): Promise<TaggedOpenRouterItem[]> => {
     );
     const externalMediaNote = toolResultExternalMediaText(
       isInspectMedia,
-      e.attachments,
+      safeAttachments,
     );
     const rawOutput = `${e.result}${externalMediaNote}`;
     return [{
@@ -496,7 +499,7 @@ async (e: OpenRouterHistoryEvent): Promise<TaggedOpenRouterItem[]> => {
         role: "user",
         content: [{
           type: "input_text",
-          text: `${e.name} reacted ${e.reaction}`,
+          text: formatParticipantReaction(e.name, e.reaction),
         }],
       },
     }];

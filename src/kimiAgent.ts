@@ -14,6 +14,9 @@ import {
   doNothingEventWithMetadata,
   estimateTokens,
   formatExternalEvent,
+  formatParticipantEditMessage,
+  formatParticipantReaction,
+  formatParticipantUtterance,
   formatSystemNotification,
   generateId,
   getStreamChunk,
@@ -24,6 +27,7 @@ import {
   noResponseTag,
   ownThoughtTurnWithMetadata,
   ownUtteranceTurnWithMetadata,
+  sanitizeUntrustedAttachments,
   systemInstructionTail,
   systemNotificationRegex,
   type Tool,
@@ -283,14 +287,12 @@ async (e: KimiHistoryEvent): Promise<TaggedMessage[]> => {
     e.type === "participant_utterance" || e.type === "participant_edit_message"
   ) {
     const text = e.type === "participant_edit_message"
-      ? `${e.name} edited message "${
-        getRefText(e.onMessage).slice(0, 100)
-      }" to: ${e.text}`
-      : e.text
-      ? `${e.name}: ${e.text}`
-      : "";
+      ? formatParticipantEditMessage(e.name, getRefText(e.onMessage), e.text)
+      : formatParticipantUtterance(e.name, e.text);
 
-    const contentParts = await attachmentsToContentParts(e.attachments);
+    const contentParts = await attachmentsToContentParts(
+      sanitizeUntrustedAttachments(e.attachments),
+    );
 
     if (contentParts && contentParts.length > 0) {
       const textPart: OpenAI.Chat.Completions.ChatCompletionContentPart = {
@@ -415,7 +417,7 @@ async (e: KimiHistoryEvent): Promise<TaggedMessage[]> => {
     return [{
       msg: {
         role: "user",
-        content: `${e.name} reacted ${e.reaction}`,
+        content: formatParticipantReaction(e.name, e.reaction),
       },
     }];
   }
@@ -450,7 +452,7 @@ const actionToTool = (
 
 type BuildReqFn = (events: KimiHistoryEvent[]) => Promise<KimiRequestParams>;
 
-const buildReq = (
+export const buildKimiReq = (
   prompt: string,
   tools: Tool<ZodType>[],
   skills: AgentSpec["skills"],
@@ -861,7 +863,7 @@ async (events: KimiHistoryEvent[]): Promise<KimiHistoryEvent[]> => {
   ].join("\n\n");
 
   const kimiOutput = await callKimiWithFixHistory(
-    buildReq(
+    buildKimiReq(
       enhancedPrompt,
       tools,
       allSkills ?? skills,

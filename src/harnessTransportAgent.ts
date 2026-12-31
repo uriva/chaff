@@ -12,6 +12,7 @@ import {
   doNothingEvent,
   doNothingTool,
   doNothingToolName,
+  formatParticipantUtterance,
   generateId,
   getSpecForTurn,
   getStreamChunk,
@@ -20,10 +21,13 @@ import {
   isRecord,
   learnSkillToolName,
   type MediaAttachment,
+  neutralizeControlPrefixes,
   noResponseTag,
   ownUtteranceTurn,
+  participantMessagePrefix,
   qualifiedToolName,
   referenceToolName,
+  sanitizeParticipantName,
   type Skill,
   type Tool,
   toolResultTurn,
@@ -82,16 +86,22 @@ const formatTimestamp = (timestampMs: number, timezoneIANA: string): string => {
   }
 };
 
+const sanitizeInlineTranscriptText = (text: string): string =>
+  neutralizeControlPrefixes(text).replace(/\n+/g, " ");
+
 const formatAttachments = (attachments?: MediaAttachment[]): string =>
   !attachments || empty(attachments) ? "" : " " +
     attachments
-      .map((a) =>
-        a.kind === "file"
-          ? `[Attachment (${a.mimeType}): ${a.fileUri}${
-            a.caption ? ` — ${a.caption}` : ""
-          }]`
-          : `[Attachment (${a.mimeType})${a.caption ? `: ${a.caption}` : ""}]`
-      )
+      .map((a) => {
+        const caption = a.caption
+          ? sanitizeInlineTranscriptText(a.caption)
+          : "";
+        return a.kind === "file"
+          ? `[Attachment (${a.mimeType}): ${
+            sanitizeInlineTranscriptText(a.fileUri)
+          }${caption ? ` — ${caption}` : ""}]`
+          : `[Attachment (${a.mimeType})${caption ? `: ${caption}` : ""}]`;
+      })
       .join(" ");
 
 const serializeToolResultForTranscript = (result: unknown): string => {
@@ -105,12 +115,14 @@ export const formatHistoryEventForHarness = (
 (event: HistoryEvent): string | null => {
   const ts = formatTimestamp(event.timestamp, timezoneIANA);
   if (event.type === "participant_utterance") {
-    return `[${ts}] ${event.name}: ${event.text}${
-      formatAttachments(event.attachments)
-    }`;
+    const framed = formatParticipantUtterance(event.name, event.text) ||
+      `${participantMessagePrefix} ${sanitizeParticipantName(event.name)}]:`;
+    return `[${ts}] ${framed}${formatAttachments(event.attachments)}`;
   }
   if (event.type === "participant_edit_message") {
-    return `[${ts}] ${event.name} (edited): ${event.text}${
+    return `[${ts}] ${participantMessagePrefix} ${
+      sanitizeParticipantName(event.name)
+    }] (edited): ${neutralizeControlPrefixes(event.text)}${
       formatAttachments(event.attachments)
     }`;
   }
@@ -137,7 +149,7 @@ export const formatHistoryEventForHarness = (
   }
   if (event.type === "tool_result") {
     return `[${ts}] Tool result (${event.toolCallId ?? event.id}): ${
-      serializeToolResultForTranscript(event.result)
+      neutralizeControlPrefixes(serializeToolResultForTranscript(event.result))
     }`;
   }
   if (event.type === "own_thought") {

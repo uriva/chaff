@@ -8,6 +8,9 @@ import {
   doNothingEventWithMetadata,
   estimateTokens,
   formatExternalEvent,
+  formatParticipantEditMessage,
+  formatParticipantReaction,
+  formatParticipantUtterance,
   formatSystemNotification,
   generateId,
   getStreamChunk,
@@ -17,6 +20,7 @@ import {
   noResponseTag,
   ownThoughtTurnWithMetadata,
   ownUtteranceTurnWithMetadata,
+  sanitizeUntrustedAttachments,
   systemInstructionTail,
   systemNotificationRegex,
   type Tool,
@@ -211,13 +215,11 @@ async (e: MetaHistoryEvent): Promise<TaggedMetaItem[]> => {
     e.type === "participant_utterance" || e.type === "participant_edit_message"
   ) {
     const text = e.type === "participant_edit_message"
-      ? `${e.name} edited message "${
-        getRefText(e.onMessage).slice(0, 100)
-      }" to: ${e.text}`
-      : e.text
-      ? `${e.name}: ${e.text}`
-      : "";
-    const mediaParts = await attachmentsToMetaParts(e.attachments);
+      ? formatParticipantEditMessage(e.name, getRefText(e.onMessage), e.text)
+      : formatParticipantUtterance(e.name, e.text);
+    const mediaParts = await attachmentsToMetaParts(
+      sanitizeUntrustedAttachments(e.attachments),
+    );
     const content: MetaInputContentPart[] = [
       {
         type: "input_text",
@@ -267,7 +269,9 @@ async (e: MetaHistoryEvent): Promise<TaggedMetaItem[]> => {
   }
 
   if (e.type === "tool_result") {
-    const mediaParts = await attachmentsToMetaParts(e.attachments);
+    const mediaParts = await attachmentsToMetaParts(
+      sanitizeUntrustedAttachments(e.attachments),
+    );
     return [{
       item: {
         type: "function_call_output",
@@ -340,7 +344,7 @@ async (e: MetaHistoryEvent): Promise<TaggedMetaItem[]> => {
         role: "user",
         content: [{
           type: "input_text",
-          text: `${e.name} reacted ${e.reaction}`,
+          text: formatParticipantReaction(e.name, e.reaction),
         }],
       },
     }];

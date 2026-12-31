@@ -13,6 +13,7 @@ import {
 import { z } from "zod/v4";
 import {
   accessTokenCounter,
+  compactedSummaryPrefixes,
   estimateHistoryTokensUpperBound,
   type HistoryEvent,
 } from "./agent.ts";
@@ -112,10 +113,7 @@ export const groupToolCallPairs = (
 };
 
 export const isCompactedSummaryText = (text: string): boolean =>
-  text.startsWith("[This summary covers") ||
-  text.startsWith("Past conversation history was compacted") ||
-  text.startsWith("History compacted:") ||
-  text.startsWith("[SYSTEM SUMMARY");
+  compactedSummaryPrefixes.some((prefix) => text.startsWith(prefix));
 
 const isOwnUtterance = (e: HistoryEvent): boolean =>
   e.type === "own_utterance" || e.type === "own_edit_message";

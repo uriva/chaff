@@ -11,6 +11,9 @@ import {
   doNothingEventWithMetadata,
   estimateTokens,
   formatExternalEvent,
+  formatParticipantEditMessage,
+  formatParticipantReaction,
+  formatParticipantUtterance,
   formatSystemNotification,
   generateId,
   getStreamChunk,
@@ -21,6 +24,7 @@ import {
   noResponseTag,
   ownThoughtTurnWithMetadata,
   ownUtteranceTurnWithMetadata,
+  sanitizeUntrustedAttachments,
   systemInstructionTail,
   systemNotificationRegex,
   type Tool,
@@ -201,14 +205,12 @@ async (
     e.type === "participant_utterance" || e.type === "participant_edit_message"
   ) {
     const text = e.type === "participant_edit_message"
-      ? `${e.name} edited message "${
-        getRefText(e.onMessage).slice(0, 100)
-      }" to: ${e.text}`
-      : e.text
-      ? `${e.name}: ${e.text}`
-      : "";
+      ? formatParticipantEditMessage(e.name, getRefText(e.onMessage), e.text)
+      : formatParticipantUtterance(e.name, e.text);
 
-    const contentBlocks = await attachmentsToContentBlocks(e.attachments);
+    const contentBlocks = await attachmentsToContentBlocks(
+      sanitizeUntrustedAttachments(e.attachments),
+    );
 
     if (contentBlocks && contentBlocks.length > 0) {
       const textBlock: Anthropic.Messages.TextBlockParam = {
@@ -315,7 +317,7 @@ async (
   if (e.type === "participant_reaction") {
     return [{
       role: "user",
-      content: `${e.name} reacted ${e.reaction}`,
+      content: formatParticipantReaction(e.name, e.reaction),
     }];
   }
 
@@ -499,7 +501,7 @@ const ensureToolResultsForToolUses = (
   return result;
 };
 
-const buildReq = (
+export const buildAnthropicReq = (
   systemPrompt: string,
   tools: Tool<ZodType>[],
   skills: AgentSpec["skills"],
@@ -865,7 +867,7 @@ async (events: AnthropicHistoryEvent[]): Promise<AnthropicHistoryEvent[]> => {
   ].join("\n\n");
 
   const anthropicOutput = await callAnthropicWithFixHistory(
-    buildReq(
+    buildAnthropicReq(
       enhancedPrompt,
       tools,
       allSkills ?? skills,

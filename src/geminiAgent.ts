@@ -39,6 +39,10 @@ import {
   estimateHistoryTokensUpperBound,
   estimateTokens,
   formatExternalEvent,
+  formatOrphanToolResult,
+  formatParticipantEditMessage,
+  formatParticipantReaction,
+  formatParticipantUtterance,
   formatSystemNotification,
   generateId,
   generateTimestamp,
@@ -50,6 +54,7 @@ import {
   isRecord,
   type MediaAttachment,
   type MessageId,
+  neutralizeControlPrefixes,
   noResponseTag,
   type OwnEditMessage,
   ownThoughtTurnWithMetadata,
@@ -59,6 +64,7 @@ import {
   type ParticipantUtterance,
   reportModelCallMeta,
   safetyWarningText,
+  sanitizeUntrustedAttachments,
   systemInstructionTail,
   thinkingTokenExhaustionWarningText,
   type Tool,
@@ -1165,19 +1171,15 @@ const historyEventToContent = (
     e.type === "participant_edit_message"
   ) {
     const text = e.type === "participant_edit_message"
-      ? `${e.name} edited message "${
-        getRefText(e.onMessage).slice(0, 100)
-      }" to: ${e.text}`
-      : e.text
-      ? `${e.name}: ${e.text}`
-      : "";
+      ? formatParticipantEditMessage(e.name, getRefText(e.onMessage), e.text)
+      : formatParticipantUtterance(e.name, e.text);
     const parts = [
       text
         ? {
           text: stampText(text),
         }
         : undefined,
-      ...attachmentsToPartsOrEmpty(e.attachments),
+      ...attachmentsToPartsOrEmpty(sanitizeUntrustedAttachments(e.attachments)),
     ].filter((x): x is Part => !!x);
     return wrapUserContent(nonempty(parts) ? parts : [{ text: " " }]);
   }
@@ -1222,17 +1224,17 @@ const historyEventToContent = (
       ? toolCall.name
       : undefined;
     const isInspectMedia = name === inspectMediaUrlToolName;
-    const formattedResult = stampText(
-      stripAnsi(
-        e.result + toolResultExternalMediaText(isInspectMedia, e.attachments),
-      ),
+    const safeAttachments = sanitizeUntrustedAttachments(e.attachments);
+    const rawResult = stripAnsi(
+      e.result + toolResultExternalMediaText(isInspectMedia, safeAttachments),
     );
     if (!name) {
       return wrapUserContent([
-        { text: formattedResult },
-        ...toolResultMediaParts(false, e.attachments),
+        { text: stampText(formatOrphanToolResult(rawResult)) },
+        ...toolResultMediaParts(false, safeAttachments),
       ]);
     }
+    const formattedResult = stampText(rawResult);
     const parts: Part[] = [
       {
         functionResponse: {
@@ -1243,7 +1245,7 @@ const historyEventToContent = (
           },
         },
       },
-      ...toolResultMediaParts(isInspectMedia, e.attachments),
+      ...toolResultMediaParts(isInspectMedia, safeAttachments),
     ];
     return wrapUserContent(parts);
   }
@@ -1282,7 +1284,7 @@ const historyEventToContent = (
   }
   if (e.type === "participant_reaction") {
     return wrapUserContent([{
-      text: `${e.name} reacted ${e.reaction}`,
+      text: formatParticipantReaction(e.name, e.reaction),
     }]);
   }
   if (e.type === "do_nothing") {
@@ -1624,7 +1626,9 @@ const toolResultToOwnThought = (e: GeminiHistoryEvent): GeminiHistoryEvent => ({
   isOwn: true,
   id: e.id,
   timestamp: e.timestamp,
-  text: `The tool returned: ${"result" in e ? e.result : ""}`,
+  text: `The tool returned: ${
+    neutralizeControlPrefixes("result" in e ? e.result : "")
+  }`,
 });
 
 const textToOwnThought = (e: GeminiHistoryEvent): GeminiHistoryEvent => ({
