@@ -1,4 +1,6 @@
 import { assert } from "@std/assert";
+import { pipe } from "gamla";
+import { injectAllowLoopbackMediaFetch } from "../mod.ts";
 import { type HistoryEvent, participantUtteranceTurn } from "../src/agent.ts";
 import { agentDeps, runForAllProviders } from "../test_helpers.ts";
 
@@ -43,7 +45,10 @@ runForAllProviders(
       }),
     ];
 
-    await agentDeps(mockHistory)(runAgentWithProvider)({
+    await pipe(
+      agentDeps(mockHistory),
+      injectAllowLoopbackMediaFetch(() => true),
+    )(runAgentWithProvider)({
       maxIterations: 3,
       tools: [],
       prompt:

@@ -34,26 +34,29 @@ import {
 } from "./internalMessageMetadata.ts";
 import { isRetryableError, normalizeError } from "./utils.ts";
 
-import { encodeBase64 } from "./runtime.ts";
+import {
+  defaultMaxMediaBytes,
+  safeFetchAttachmentBase64,
+} from "./safeMediaFetch.ts";
+
+const anthropicImageMimeTypes: ReadonlySet<string> = new Set([
+  "image/jpeg",
+  "image/png",
+  "image/gif",
+  "image/webp",
+]);
 
 const fetchFileAttachment = async (
   attachment: MediaAttachment,
-): Promise<string | null> => {
-  if (attachment.kind !== "file" || !attachment.fileUri) return null;
-
-  try {
-    const response = await fetch(attachment.fileUri);
-    if (!response.ok) {
-      console.error(`Failed to fetch attachment: ${response.status}`);
-      await response.body?.cancel();
-      return null;
-    }
-    const arrayBuffer = await response.arrayBuffer();
-    return encodeBase64(new Uint8Array(arrayBuffer));
-  } catch (e) {
-    console.error("Error fetching file attachment:", e);
-    return null;
-  }
+): Promise<{ base64: string; mimeType: string } | null> => {
+  const result = await safeFetchAttachmentBase64(attachment, {
+    maxBytes: defaultMaxMediaBytes,
+    allowTextLike: false,
+    allowedMimeTypes: anthropicImageMimeTypes,
+  });
+  return result.kind === "ok"
+    ? { base64: result.base64, mimeType: result.mimeType }
+    : null;
 };
 
 const anthropicApiKeyInjection: Injection<() => string> = context(
@@ -126,13 +129,12 @@ type AnthropicMediaType =
 
 const isImageMimeType = (
   mimeType: string,
-): mimeType is AnthropicMediaType =>
-  ["image/jpeg", "image/png", "image/gif", "image/webp"].includes(mimeType);
+): mimeType is AnthropicMediaType => anthropicImageMimeTypes.has(mimeType);
 
 const sanitizeToolId = (id: string): string =>
   id.replace(/[^a-zA-Z0-9_-]/g, "_");
 
-const attachmentsToContentBlocks = async (
+export const attachmentsToContentBlocks = async (
   attachments?: MediaAttachment[],
 ): Promise<Anthropic.Messages.ContentBlockParam[] | undefined> => {
   if (!attachments || empty(attachments)) return undefined;
@@ -157,14 +159,16 @@ const attachmentsToContentBlocks = async (
         });
       }
     } else if (att.kind === "file" && att.fileUri) {
-      const base64 = await fetchFileAttachment(att);
-      if (base64 && isImageMimeType(att.mimeType)) {
+      const fetched = isImageMimeType(att.mimeType)
+        ? await fetchFileAttachment(att)
+        : null;
+      if (fetched && isImageMimeType(fetched.mimeType)) {
         blocks.push({
           type: "image",
           source: {
             type: "base64",
-            media_type: att.mimeType,
-            data: base64,
+            media_type: fetched.mimeType,
+            data: fetched.base64,
           },
         });
       } else {

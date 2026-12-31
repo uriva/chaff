@@ -9,7 +9,11 @@ import {
   isTextLikeGeminiMimeType,
   maxGeminiTextAttachmentBytes,
 } from "./gemini.ts";
-import { decodeBase64, encodeBase64 } from "./runtime.ts";
+import { decodeBase64 } from "./runtime.ts";
+import {
+  isSafePublicHttpsUrl,
+  safeFetchAttachmentBase64,
+} from "./safeMediaFetch.ts";
 import { type ModelOpts, validateAgainstSchema } from "./utils.ts";
 
 export const openrouterModelVersion = "openrouter/auto";
@@ -580,17 +584,6 @@ const isYouTubeUrl = (url: string): boolean => {
   }
 };
 
-const isPublicHttpsUrl = (url: string): boolean => {
-  try {
-    const parsed = new URL(url);
-    return parsed.protocol === "https:" &&
-      parsed.hostname !== "localhost" &&
-      parsed.hostname !== "127.0.0.1";
-  } catch {
-    return false;
-  }
-};
-
 const captionParts = (caption?: string): OpenRouterInputContentPart[] =>
   caption?.trim()
     ? [{ type: "input_text", text: `[Attachment caption: ${caption.trim()}]` }]
@@ -603,7 +596,7 @@ const pdfFilename = (caption?: string): string => {
 };
 
 type FetchAttachmentResult =
-  | { kind: "ok"; base64: string }
+  | { kind: "ok"; base64: string; mimeType: string }
   | { kind: "oversized" }
   | { kind: "error" };
 
@@ -613,30 +606,17 @@ const fetchFileAttachmentBase64 = async (
   if (attachment.kind !== "file" || !attachment.fileUri) {
     return { kind: "error" };
   }
-  try {
-    const response = await fetch(attachment.fileUri);
-    if (!response.ok) {
-      console.error(`Failed to fetch attachment: ${response.status}`);
-      await response.body?.cancel();
-      return { kind: "error" };
-    }
-    const contentLengthHeader = response.headers.get("content-length");
-    if (
-      contentLengthHeader &&
-      Number(contentLengthHeader) > maxOpenRouterMediaBytes
-    ) {
-      await response.body?.cancel();
-      return { kind: "oversized" };
-    }
-    const arrayBuffer = await response.arrayBuffer();
-    if (arrayBuffer.byteLength > maxOpenRouterMediaBytes) {
-      return { kind: "oversized" };
-    }
-    return { kind: "ok", base64: encodeBase64(new Uint8Array(arrayBuffer)) };
-  } catch (e) {
-    console.error("Error fetching file attachment:", e);
-    return { kind: "error" };
+  const normalized = normalizeMimeType(attachment.mimeType);
+  const isText = isTextLikeGeminiMimeType(normalized);
+  const result = await safeFetchAttachmentBase64(attachment, {
+    maxBytes: isText ? maxGeminiTextAttachmentBytes : maxOpenRouterMediaBytes,
+    allowTextLike: isText,
+  });
+  if (result.kind === "ok") {
+    return { kind: "ok", base64: result.base64, mimeType: result.mimeType };
   }
+  if (result.kind === "oversized") return { kind: "oversized" };
+  return { kind: "error" };
 };
 
 const decodeTextAttachment = (
@@ -727,7 +707,7 @@ const fallbackUrlAttachmentToOpenRouterParts = (
   oversized: boolean,
 ): OpenRouterInputContentPart[] => {
   const normalized = normalizeMimeType(att.mimeType);
-  if (isPublicHttpsUrl(att.fileUri)) {
+  if (isSafePublicHttpsUrl(att.fileUri)) {
     if (supportedImageMimeTypes.has(normalized)) {
       return [
         ...captionParts(att.caption),
@@ -773,7 +753,7 @@ const singleAttachmentToOpenRouterParts = async (
   const fetched = await fetchFileAttachmentBase64(att);
   if (fetched.kind === "ok") {
     return await base64AttachmentToOpenRouterParts(
-      att.mimeType,
+      fetched.mimeType,
       fetched.base64,
       att.caption,
     );

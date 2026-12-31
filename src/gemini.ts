@@ -35,6 +35,12 @@ import { z, type ZodType } from "zod/v4";
 import type { MediaAttachment } from "./agent.ts";
 import { makeCache } from "./cacher.ts";
 import { routeTask } from "./decisionModel.ts";
+import {
+  isMediaFetchError,
+  maxGeminiMediaUploadBytes,
+  safeFetchMediaBytes,
+  safeFetchMediaStream,
+} from "./safeMediaFetch.ts";
 
 import { pruneDefaultsFromRequired } from "./toolTyping.ts";
 
@@ -653,31 +659,30 @@ const fetchAndUploadToGemini = async (
   url: string,
   mimeType: string,
 ): Promise<UploadResult> => {
-  const res = await fetch(url);
-  if (!res.ok || !res.body) {
-    await res.body?.cancel();
-    throw new Error(`Failed to fetch file for Gemini upload: ${url}`);
-  }
   if (isTextLikeGeminiMimeType(mimeType)) {
-    const contentLength = Number(res.headers.get("content-length") || "0");
-    if (contentLength > maxGeminiTextAttachmentBytes) {
-      await res.body.cancel();
-      throw new Error(
-        `Text attachment exceeds maximum size for direct Gemini upload (${contentLength} bytes > ${maxGeminiTextAttachmentBytes} bytes)`,
-      );
-    }
-    const bytes = new Uint8Array(await res.arrayBuffer());
-    if (bytes.byteLength > maxGeminiTextAttachmentBytes) {
-      throw new Error(
-        `Text attachment exceeds maximum size for direct Gemini upload (${bytes.byteLength} bytes > ${maxGeminiTextAttachmentBytes} bytes)`,
-      );
-    }
+    const { bytes } = await safeFetchMediaBytes(url, {
+      declaredMimeType: mimeType,
+      maxBytes: maxGeminiTextAttachmentBytes,
+      allowTextLike: true,
+    }).catch((error: unknown) => {
+      if (isMediaFetchError(error, "oversized")) {
+        throw new Error(
+          `Text attachment exceeds maximum size for direct Gemini upload (${error.message})`,
+        );
+      }
+      throw error;
+    });
     return accessRawUploadBlobToGemini()(
       new Blob([bytes], { type: mimeType }),
       mimeType,
     );
   }
-  return accessRawUploadBlobToGemini()(res.body, mimeType);
+  const { stream, mimeType: resolvedMime } = await safeFetchMediaStream(url, {
+    declaredMimeType: mimeType,
+    maxBytes: maxGeminiMediaUploadBytes,
+    allowTextLike: false,
+  });
+  return accessRawUploadBlobToGemini()(stream, resolvedMime);
 };
 
 const fetchAndUploadToGeminiCached = (

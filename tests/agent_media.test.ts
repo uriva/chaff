@@ -1,6 +1,8 @@
 import { assert, assertEquals } from "@std/assert";
 import { type Content, type Part, ThinkingLevel } from "@google/genai";
+import { pipe } from "gamla";
 import { z } from "zod/v4";
+import { injectAllowLoopbackMediaFetch } from "../mod.ts";
 import {
   type HistoryEvent,
   participantUtteranceTurn,
@@ -152,7 +154,10 @@ runForAllProviders(
       }),
     ];
 
-    await agentDeps(mockHistory)(runAgentWithProvider)({
+    await pipe(
+      agentDeps(mockHistory),
+      injectAllowLoopbackMediaFetch(() => true),
+    )(runAgentWithProvider)({
       maxIterations: 3,
       tools: [],
       prompt: "You can see images attached by the user.",
@@ -232,7 +237,10 @@ runForAllProviders(
       }),
     ];
 
-    await agentDeps(mockHistory)(runAgentWithProvider)({
+    await pipe(
+      agentDeps(mockHistory),
+      injectAllowLoopbackMediaFetch(() => true),
+    )(runAgentWithProvider)({
       maxIterations: 3,
       tools: [],
       prompt: "You can see images attached by the user.",
@@ -280,7 +288,10 @@ runForAllProviders(
       }),
     ];
 
-    await agentDeps(mockHistory)(runAgentWithProvider)({
+    await pipe(
+      agentDeps(mockHistory),
+      injectAllowLoopbackMediaFetch(() => true),
+    )(runAgentWithProvider)({
       maxIterations: 5,
       tools: [{
         name: "returnMediaUrl",

@@ -20,9 +20,14 @@ import {
   dropCompactedSettledSegments,
   segmentHistoryEvents,
 } from "./compaction.ts";
+import {
+  defaultMaxMediaBytes,
+  isValidMedia,
+  safeFetchMediaBytes,
+} from "./safeMediaFetch.ts";
 import { defaultSegmentGapMs, inspectMediaUrlToolName } from "./utils.ts";
 
-export { inspectMediaUrlToolName };
+export { inspectMediaUrlToolName, isValidMedia };
 
 export const defaultInspectMediaTimeoutMs = 30_000;
 
@@ -34,6 +39,13 @@ export const injectInspectMediaTimeoutMs =
   inspectMediaTimeoutMsInjection.inject;
 export const accessInspectMediaTimeoutMs =
   inspectMediaTimeoutMsInjection.access;
+
+const inspectMediaEnabledInjection: Injection<() => boolean> = context(
+  (): boolean => true,
+);
+
+export const injectInspectMediaEnabled = inspectMediaEnabledInjection.inject;
+export const accessInspectMediaEnabled = inspectMediaEnabledInjection.access;
 
 export const alreadyVisibleMediaMessage = (url: string): string =>
   `Media from ${url} is already visible in your active conversation context — inspect it directly without calling ${inspectMediaUrlToolName} again.`;
@@ -104,65 +116,13 @@ export const isMediaUrlAlreadyVisibleInHistory = async (
   });
 };
 
-const contentType = (response: Response, fallback: string) =>
-  response.headers.get("content-type")?.split(";")[0]?.trim() || fallback;
-
-const isPng = (bytes: Uint8Array) =>
-  bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e &&
-  bytes[3] === 0x47;
-
-const isJpeg = (bytes: Uint8Array) => bytes[0] === 0xff && bytes[1] === 0xd8;
-
-const isGif = (bytes: Uint8Array) =>
-  bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46;
-
-const isWebp = (bytes: Uint8Array) =>
-  bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 &&
-  bytes[3] === 0x46 && bytes[8] === 0x57 && bytes[9] === 0x45 &&
-  bytes[10] === 0x42 && bytes[11] === 0x50;
-
-const isValidMedia = (mimeType: string, bytes: Uint8Array) => {
-  if (mimeType === "image/png") return isPng(bytes);
-  if (mimeType === "image/jpeg") return isJpeg(bytes);
-  if (mimeType === "image/gif") return isGif(bytes);
-  if (mimeType === "image/webp") return isWebp(bytes);
-  return true;
-};
-
-const isTimeoutOrAbortError = (error: unknown): boolean =>
-  error instanceof Error &&
-  (error.name === "AbortError" || error.name === "TimeoutError");
-
 const fetchMedia = async (url: string, mimeType: string | undefined) => {
-  const { protocol } = new URL(url);
-  if (protocol !== "http:" && protocol !== "https:") {
-    throw new Error(`Unsupported media URL protocol: ${protocol}`);
-  }
-  const timeoutMs = accessInspectMediaTimeoutMs();
-  const response = await fetch(url, {
-    signal: AbortSignal.timeout(timeoutMs),
-  }).catch((error: unknown) => {
-    if (isTimeoutOrAbortError(error)) {
-      throw new Error(
-        `Failed to fetch media from ${url}: request timed out after ${timeoutMs}ms`,
-      );
-    }
-    throw error;
+  const { bytes, mimeType: resolvedMimeType } = await safeFetchMediaBytes(url, {
+    declaredMimeType: mimeType,
+    timeoutMs: accessInspectMediaTimeoutMs(),
+    maxBytes: defaultMaxMediaBytes,
+    allowTextLike: false,
   });
-  if (!response.ok) {
-    await response.body?.cancel();
-    throw new Error(`Failed to fetch media: ${response.status}`);
-  }
-  const bytes = new Uint8Array(await response.arrayBuffer());
-  const resolvedMimeType = contentType(
-    response,
-    mimeType ?? "application/octet-stream",
-  );
-  if (!isValidMedia(resolvedMimeType, bytes)) {
-    throw new Error(
-      `Fetched media does not match declared MIME type ${resolvedMimeType}`,
-    );
-  }
   return { dataBase64: encodeBase64(bytes), mimeType: resolvedMimeType };
 };
 

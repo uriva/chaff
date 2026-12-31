@@ -27,7 +27,10 @@ import { runHarnessTransportAgent } from "./src/harnessTransportAgent.ts";
 import { deepseekAgentCaller } from "./src/deepseekAgent.ts";
 import { geminiAgentCaller, prepareGeminiHistory } from "./src/geminiAgent.ts";
 import { validateZodSchema } from "./src/gemini.ts";
-import { inspectMediaUrlTool } from "./src/inspectMediaTool.ts";
+import {
+  accessInspectMediaEnabled,
+  inspectMediaUrlTool,
+} from "./src/inspectMediaTool.ts";
 import { kimiAgentCaller } from "./src/kimiAgent.ts";
 import { hasKimiToken } from "./src/kimiJson.ts";
 import { metaAgentCaller } from "./src/metaAgent.ts";
@@ -146,10 +149,9 @@ const resolvePreparedCallModel = (
   });
 };
 
-const builtinTools = [inspectMediaUrlTool];
-
 const addBuiltinTools = (spec: AgentSpec): AgentSpec => {
   const existingToolNames = new Set(spec.tools.map(({ name }) => name));
+  const mediaTool = accessInspectMediaEnabled() ? [inspectMediaUrlTool] : [];
   const scratchTool = spec.toolOutputScratchPad
     ? [createReadScratchFileTool(spec.toolOutputScratchPad)]
     : [];
@@ -163,7 +165,7 @@ const addBuiltinTools = (spec: AgentSpec): AgentSpec => {
     ...spec,
     tools: [
       ...spec.tools,
-      ...builtinTools.filter(({ name }) => !existingToolNames.has(name)),
+      ...mediaTool.filter(({ name }) => !existingToolNames.has(name)),
       ...scratchTool.filter(({ name }) => !existingToolNames.has(name)),
       ...cleanTool.filter(({ name }) => !existingToolNames.has(name)),
       ...searchTool.filter(({ name }) => !existingToolNames.has(name)),
@@ -343,10 +345,32 @@ export { injectAnthropicToken } from "./src/anthropicAgent.ts";
 export {
   alreadyVisibleMediaMessage,
   defaultInspectMediaTimeoutMs,
+  injectInspectMediaEnabled,
   injectInspectMediaTimeoutMs,
   inspectMediaUrlTool,
   inspectMediaUrlToolName,
 } from "./src/inspectMediaTool.ts";
+export {
+  defaultMaxMediaBytes,
+  defaultMaxMediaRedirects,
+  injectAllowLoopbackMediaFetch,
+  injectMediaDnsResolver,
+  injectMediaFetch,
+  injectMediaUrlPolicy,
+  isMediaFetchError,
+  isSafePublicHttpsUrl,
+  isValidMedia,
+  maxGeminiMediaUploadBytes,
+  type MediaDnsResolver,
+  type MediaFetchError,
+  type MediaFetchErrorKind,
+  type MediaFetchFn,
+  type MediaUrlPolicy,
+  safeFetchMediaBytes,
+  safeFetchMediaStream,
+  supportedMediaMimeTypes,
+  validateSafeMediaUrl,
+} from "./src/safeMediaFetch.ts";
 export { injectCacher } from "./src/cacher.ts";
 export {
   applyCleanActiveMemoryDirectives,

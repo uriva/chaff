@@ -2,7 +2,7 @@ import { assert, assertEquals } from "@std/assert";
 import { ThinkingLevel } from "@google/genai";
 import { pipe } from "gamla";
 import { z } from "zod/v4";
-import { runAgent } from "../mod.ts";
+import { injectAllowLoopbackMediaFetch, runAgent } from "../mod.ts";
 import {
   externalEventTurn,
   type HistoryEvent,
@@ -508,6 +508,7 @@ Deno.test(
 
     await pipe(
       inMemoryDeps(history),
+      injectAllowLoopbackMediaFetch(() => true),
       injectInspectMediaTimeoutMs(() => 60),
       injectCallModel(() => {
         counter.iter += 1;

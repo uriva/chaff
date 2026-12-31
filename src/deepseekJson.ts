@@ -9,7 +9,11 @@ import {
   isTextLikeGeminiMimeType,
   maxGeminiTextAttachmentBytes,
 } from "./gemini.ts";
-import { decodeBase64, encodeBase64 } from "./runtime.ts";
+import { decodeBase64 } from "./runtime.ts";
+import {
+  defaultMaxMediaBytes,
+  safeFetchAttachmentBase64,
+} from "./safeMediaFetch.ts";
 import { type ModelOpts, validateAgainstSchema } from "./utils.ts";
 
 export const deepseekModelVersion = "deepseek-flash";
@@ -273,21 +277,19 @@ const normalizeMimeType = (mimeType: string): string =>
 
 const fetchFileAttachmentBase64 = async (
   attachment: MediaAttachment,
-): Promise<string | null> => {
+): Promise<{ base64: string; mimeType: string } | null> => {
   if (attachment.kind !== "file" || !attachment.fileUri) return null;
-  try {
-    const response = await fetch(attachment.fileUri);
-    if (!response.ok) {
-      console.error(`Failed to fetch attachment: ${response.status}`);
-      await response.body?.cancel();
-      return null;
-    }
-    const arrayBuffer = await response.arrayBuffer();
-    return encodeBase64(new Uint8Array(arrayBuffer));
-  } catch (e) {
-    console.error("Error fetching file attachment:", e);
-    return null;
-  }
+  const normalized = normalizeMimeType(attachment.mimeType);
+  const isText = isTextLikeGeminiMimeType(normalized);
+  if (!supportedImageMimeTypes.has(normalized) && !isText) return null;
+  const result = await safeFetchAttachmentBase64(attachment, {
+    maxBytes: isText ? maxGeminiTextAttachmentBytes : defaultMaxMediaBytes,
+    allowTextLike: isText,
+    allowedMimeTypes: isText ? undefined : supportedImageMimeTypes,
+  });
+  return result.kind === "ok"
+    ? { base64: result.base64, mimeType: result.mimeType }
+    : null;
 };
 
 const decodeTextAttachment = (
@@ -341,9 +343,13 @@ const singleAttachmentToDeepSeekPart = async (
       att.caption,
     );
   }
-  const base64 = await fetchFileAttachmentBase64(att);
-  if (base64) {
-    return base64AttachmentToDeepSeekPart(att.mimeType, base64, att.caption);
+  const fetched = await fetchFileAttachmentBase64(att);
+  if (fetched) {
+    return base64AttachmentToDeepSeekPart(
+      fetched.mimeType,
+      fetched.base64,
+      att.caption,
+    );
   }
   return {
     type: "input_text",

@@ -45,26 +45,29 @@ import {
 
 export { injectKimiToken };
 
-import { encodeBase64 } from "./runtime.ts";
+import {
+  defaultMaxMediaBytes,
+  safeFetchAttachmentBase64,
+  supportedMediaMimeTypes,
+} from "./safeMediaFetch.ts";
+
+const kimiSupportedMimeTypes: ReadonlySet<string> = new Set(
+  [...supportedMediaMimeTypes].filter((mime) =>
+    mime.startsWith("image/") || mime.startsWith("audio/")
+  ),
+);
+
 const fetchFileAttachment = async (
   attachment: MediaAttachment,
-): Promise<string | null> => {
-  if (attachment.kind !== "file" || !attachment.fileUri) return null;
-
-  try {
-    const response = await fetch(attachment.fileUri);
-    if (!response.ok) {
-      console.error(`Failed to fetch attachment: ${response.status}`);
-      await response.body?.cancel();
-      return null;
-    }
-    const arrayBuffer = await response.arrayBuffer();
-    const base64 = encodeBase64(new Uint8Array(arrayBuffer));
-    return base64;
-  } catch (e) {
-    console.error("Error fetching file attachment:", e);
-    return null;
-  }
+): Promise<{ base64: string; mimeType: string } | null> => {
+  const result = await safeFetchAttachmentBase64(attachment, {
+    maxBytes: defaultMaxMediaBytes,
+    allowTextLike: false,
+    allowedMimeTypes: kimiSupportedMimeTypes,
+  });
+  return result.kind === "ok"
+    ? { base64: result.base64, mimeType: result.mimeType }
+    : null;
 };
 
 const isTokenLimitExceeded = (error: Error) =>
@@ -105,7 +108,7 @@ type KimiRequestParams = {
   stream: boolean;
 };
 
-const attachmentsToContentParts = async (
+export const attachmentsToContentParts = async (
   attachments?: MediaAttachment[],
 ): Promise<OpenAI.Chat.Completions.ChatCompletionContentPart[] | undefined> => {
   if (!attachments || empty(attachments)) return undefined;
@@ -132,22 +135,26 @@ const attachmentsToContentParts = async (
         });
       }
     } else if (att.kind === "file" && att.fileUri) {
-      const base64 = await fetchFileAttachment(att);
-      if (base64) {
-        if (att.mimeType.startsWith("image/")) {
+      const shouldFetch = att.mimeType.startsWith("image/") ||
+        att.mimeType.startsWith("audio/");
+      const fetched = shouldFetch ? await fetchFileAttachment(att) : null;
+      if (fetched) {
+        if (fetched.mimeType.startsWith("image/")) {
           parts.push({
             type: "image_url",
-            image_url: { url: `data:${att.mimeType};base64,${base64}` },
+            image_url: {
+              url: `data:${fetched.mimeType};base64,${fetched.base64}`,
+            },
           });
-        } else if (att.mimeType.startsWith("audio/")) {
+        } else if (fetched.mimeType.startsWith("audio/")) {
           parts.push({
             type: "text",
-            text: `data:${att.mimeType};base64,${base64}`,
+            text: `data:${fetched.mimeType};base64,${fetched.base64}`,
           });
         } else {
           parts.push({
             type: "text",
-            text: `[Attachment: ${att.caption || att.mimeType}]`,
+            text: `[Attachment: ${att.caption || fetched.mimeType}]`,
           });
         }
       } else {

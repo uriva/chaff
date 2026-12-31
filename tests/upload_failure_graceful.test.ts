@@ -1,4 +1,6 @@
 import { assert } from "@std/assert";
+import { pipe } from "gamla";
+import { injectAllowLoopbackMediaFetch } from "../mod.ts";
 import { type HistoryEvent, participantUtteranceTurn } from "../src/agent.ts";
 import { injectRawUploadBlobToGemini } from "../src/gemini.ts";
 import { geminiUploadJsonParseErrorMessage } from "../src/utils.ts";
@@ -41,7 +43,10 @@ runForAllProviders(
       timezoneIANA: "UTC",
     };
 
-    await injectRawUploadBlobToGemini(() => alwaysFailingUpload)(async () => {
+    await pipe(
+      injectAllowLoopbackMediaFetch(() => true),
+      injectRawUploadBlobToGemini(() => alwaysFailingUpload),
+    )(async () => {
       // Turn 1: the file turn. The upload will fail persistently.
       await agentDeps(history)(runAgentWithProvider)(spec);
       // Turn 2: a text-only follow-up. This must NOT be bricked by the
