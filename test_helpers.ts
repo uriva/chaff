@@ -3,6 +3,7 @@ import { pipe } from "gamla";
 import { cache, waitAllWrites } from "rmmbr";
 import { z } from "zod/v4";
 import {
+  accessAnthropicModel,
   injectAnthropicToken,
   injectCacher,
   injectDeepSeekToken,
@@ -98,6 +99,9 @@ const cachingCallModelWrapper: CallModelWrapper = (
       ...(disableTools ? { toolMode: "disabled" } : {}),
       ...(provider === "openrouter" && optionalOpenRouterModel
         ? { openrouterModel: optionalOpenRouterModel }
+        : {}),
+      ...(provider === "anthropic"
+        ? { anthropicModel: accessAnthropicModel() }
         : {}),
     }),
     (events: HistoryEvent[]) => {

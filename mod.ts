@@ -184,9 +184,8 @@ const runAgentInner = (spec: AgentSpec): Promise<void> => {
         disableStreaming: true,
       }
       : rawSpecForTurn;
-    const usesGeminiThinking = specForTurn.provider !== "moonshot" &&
-      specForTurn.provider !== "anthropic";
-    const thinkingLevel = usesGeminiThinking
+    const usesThinkingLevel = specForTurn.provider !== "moonshot";
+    const thinkingLevel = usesThinkingLevel
       ? (specForTurn.thinkingLevel ?? activeThinkingLevel(history))
       : undefined;
     const sanitizedHistory = sanitizeHistorySkillsForModel(history);
@@ -339,7 +338,29 @@ export {
   unlearnSkillToolName,
   waitAllPreModelDecisions,
 } from "./src/agent.ts";
-export { injectAnthropicToken } from "./src/anthropicAgent.ts";
+export {
+  accessAnthropicModel,
+  accessAnthropicResponse,
+  accessAnthropicResponseStream,
+  type AnthropicEffort,
+  anthropicHaikuModelVersion,
+  anthropicModelVersion,
+  anthropicOpusModelVersion,
+  type AnthropicRequestParams,
+  type AnthropicResponseBlock,
+  type AnthropicResponseObject,
+  anthropicSonnetModelVersion,
+  type AnthropicStreamEvent,
+  type AnthropicUsage,
+  anthropicUsageToTokenUsage,
+  buildAnthropicReq,
+  hasAnthropicToken,
+  injectAnthropicModel,
+  injectAnthropicResponse,
+  injectAnthropicResponseStream,
+  injectAnthropicToken,
+  thinkingLevelToAnthropicEffort,
+} from "./src/anthropicAgent.ts";
 export {
   alreadyVisibleMediaMessage,
   defaultInspectMediaTimeoutMs,
