@@ -197,8 +197,15 @@ const isNonLifecycleToolPair = (pair: HistoryEvent[]): boolean => {
 };
 
 export const compactedToolCallArgsMarker = "[Compacted argument";
+export const legacyPlaceholderRejectionErrorPrefix =
+  "Error: Tool arguments contain a history-compaction placeholder";
+export const placeholderRejectionErrorPrefix =
+  "Error: Tool call rejected because YOUR call literally passed a history-compaction placeholder";
 const toolCallArgsScratchPrefix = "args-";
 const maxInlineCompactedArgChars = 400;
+const compactedArgPrefixChars = 240;
+const redactedPlaceholderArgValue =
+  "(invalid placeholder omitted — rejected by validator)";
 
 const isStandaloneCompactedArgPlaceholder = (trimmed: string): boolean =>
   trimmed.startsWith(compactedToolCallArgsMarker) &&
@@ -239,16 +246,130 @@ export const containsCompactedToolCallArgsPlaceholder = (
   return false;
 };
 
-const formatCompactedArgPlaceholder = (
-  charLength: number,
-  scratchId: string,
-): string =>
-  `${compactedToolCallArgsMarker} (${charLength} chars — omitted from history; do NOT pass this placeholder into new tool calls; inspect original via ${readScratchFileToolName}("${scratchId}"))]`;
-
-const compactArgValue = (
+export const findCompactedToolCallArgsPlaceholderPaths = (
   value: unknown,
+  prefix = "",
+): string[] => {
+  if (typeof value === "string") {
+    return isCompactedToolCallArgsPlaceholderString(value)
+      ? (prefix ? [prefix] : [])
+      : [];
+  }
+  if (Array.isArray(value)) {
+    return value.flatMap((item, idx) =>
+      findCompactedToolCallArgsPlaceholderPaths(
+        item,
+        prefix ? `${prefix}[${idx}]` : `[${idx}]`,
+      )
+    );
+  }
+  if (isObject(value)) {
+    return Object.entries(value).flatMap(([key, val]) =>
+      findCompactedToolCallArgsPlaceholderPaths(
+        val,
+        prefix ? `${prefix}.${key}` : key,
+      )
+    );
+  }
+  return [];
+};
+
+export const isPlaceholderRejectionToolResult = (
+  result: string | undefined,
+): boolean =>
+  typeof result === "string" &&
+  (result.includes(legacyPlaceholderRejectionErrorPrefix) ||
+    result.includes(placeholderRejectionErrorPrefix));
+
+const redactPlaceholderStrings = (value: unknown): unknown => {
+  if (typeof value === "string") {
+    return isCompactedToolCallArgsPlaceholderString(value)
+      ? redactedPlaceholderArgValue
+      : value;
+  }
+  if (Array.isArray(value)) {
+    return value.map(redactPlaceholderStrings);
+  }
+  if (isObject(value)) {
+    return Object.fromEntries(
+      Object.entries(value).map(([k, v]) => [k, redactPlaceholderStrings(v)]),
+    );
+  }
+  return value;
+};
+
+export const sanitizeRejectedPlaceholderToolCalls = (
+  events: HistoryEvent[],
+  activeTurnStartedAt?: number,
+): HistoryEvent[] => {
+  const resultsByCallId = new Map<
+    string,
+    Extract<HistoryEvent, { type: "tool_result" }>[]
+  >();
+  for (const e of events) {
+    if (e.type === "tool_result" && e.toolCallId) {
+      const existing = resultsByCallId.get(e.toolCallId);
+      if (existing) existing.push(e);
+      else resultsByCallId.set(e.toolCallId, [e]);
+    }
+  }
+
+  const droppedIds = new Set<string>();
+  const sanitizedCalls = new Map<
+    string,
+    Extract<HistoryEvent, { type: "tool_call" }>
+  >();
+
+  for (const e of events) {
+    if (e.type !== "tool_call") continue;
+    if (!containsCompactedToolCallArgsPlaceholder(e.parameters)) continue;
+    const pairedResults = resultsByCallId.get(e.id) ?? [];
+    const rejectionResult = pairedResults.find((r) =>
+      isPlaceholderRejectionToolResult(r.result)
+    );
+    if (!rejectionResult) continue;
+
+    if (
+      activeTurnStartedAt !== undefined &&
+      rejectionResult.timestamp < activeTurnStartedAt
+    ) {
+      droppedIds.add(e.id);
+      for (const r of pairedResults) {
+        droppedIds.add(r.id);
+      }
+    } else {
+      sanitizedCalls.set(e.id, {
+        ...e,
+        parameters: redactPlaceholderStrings(e.parameters) as Record<
+          string,
+          unknown
+        >,
+      });
+    }
+  }
+
+  if (droppedIds.size === 0 && sanitizedCalls.size === 0) {
+    return events;
+  }
+
+  return events.flatMap((e) => {
+    if (droppedIds.has(e.id)) return [];
+    const replacement = sanitizedCalls.get(e.id);
+    return [replacement ?? e];
+  });
+};
+
+const formatCompactedArgsNote = (scratchId: string): string =>
+  `[Note: long arguments for this past call were truncated in history; inspect full original arguments via ${readScratchFileToolName}("${scratchId}") if needed.]`;
+
+const hasCompactedArgsNote = (
+  resultText: string | undefined,
   scratchId: string,
-): unknown => {
+): boolean =>
+  typeof resultText === "string" &&
+  resultText.includes(`${readScratchFileToolName}("${scratchId}")`);
+
+const compactArgValue = (value: unknown): unknown => {
   if (
     value === null ||
     typeof value === "boolean" ||
@@ -259,25 +380,31 @@ const compactArgValue = (
   if (typeof value === "string") {
     return value.length <= maxInlineCompactedArgChars
       ? value
-      : formatCompactedArgPlaceholder(value.length, scratchId);
+      : `${value.slice(0, compactedArgPrefixChars).trimEnd()}…`;
   }
   const serialized = JSON.stringify(value) ?? "";
-  return serialized.length <= maxInlineCompactedArgChars
-    ? value
-    : formatCompactedArgPlaceholder(serialized.length, scratchId);
+  if (serialized.length <= maxInlineCompactedArgChars) {
+    return value;
+  }
+  if (isObject(value) && !Array.isArray(value)) {
+    return { _truncatedChars: serialized.length };
+  }
+  return [`${serialized.slice(0, compactedArgPrefixChars).trimEnd()}…`];
 };
 
 const compactParameterRecord = (
   record: Record<string, unknown>,
-  scratchId: string,
   recurseParamsKey: boolean,
 ): Record<string, unknown> =>
   Object.fromEntries(
     Object.entries(record).map(([key, value]) => [
       key,
-      recurseParamsKey && key === "params" && isObject(value)
-        ? compactParameterRecord(value, scratchId, false)
-        : compactArgValue(value, scratchId),
+      recurseParamsKey &&
+        key === "params" &&
+        isObject(value) &&
+        !Array.isArray(value)
+        ? compactParameterRecord(value, false)
+        : compactArgValue(value),
     ]),
   );
 
@@ -317,7 +444,10 @@ export const compactToolResultsInMemory = async (
   }[] = [];
   const callArgsCandidates: {
     toolCall: HistoryEvent & { type: "tool_call" };
+    toolResult: HistoryEvent & { type: "tool_result" };
     serializedArgs: string;
+    compactedParams: Record<string, unknown>;
+    scratchId: string;
   }[] = [];
 
   for (let i = 0; i < pairs.length; i++) {
@@ -342,7 +472,7 @@ export const compactToolResultsInMemory = async (
     if (
       toolCall &&
       toolResult &&
-      toolResult.result &&
+      typeof toolResult.result === "string" &&
       !isUnreadFreshToolResult(events, toolResult)
     ) {
       const completedTurnsAfter = countCompletedTurnsAfterResult(
@@ -373,8 +503,10 @@ export const compactToolResultsInMemory = async (
       if (
         command !== learnSkillToolName &&
         command !== unlearnSkillToolName &&
-        isObject(toolCall.parameters)
+        isObject(toolCall.parameters) &&
+        !Array.isArray(toolCall.parameters)
       ) {
+        const scratchId = `${toolCallArgsScratchPrefix}${toolCall.id}`;
         const serializedArgs = JSON.stringify(toolCall.parameters);
         const argsThreshold = thresholdForEvent(
           toolCall.timestamp,
@@ -384,9 +516,22 @@ export const compactToolResultsInMemory = async (
         );
         if (
           serializedArgs.length > argsThreshold &&
-          !serializedArgs.includes(compactedToolCallArgsMarker)
+          !serializedArgs.includes(compactedToolCallArgsMarker) &&
+          !hasCompactedArgsNote(toolResult.result, scratchId)
         ) {
-          callArgsCandidates.push({ toolCall, serializedArgs });
+          const compactedParams = compactParameterRecord(
+            toolCall.parameters,
+            toolCall.name === runCommandToolName,
+          );
+          if (JSON.stringify(compactedParams) !== serializedArgs) {
+            callArgsCandidates.push({
+              toolCall,
+              toolResult,
+              serializedArgs,
+              compactedParams,
+              scratchId,
+            });
+          }
         }
       }
     }
@@ -400,7 +545,17 @@ export const compactToolResultsInMemory = async (
   const [resultReplacements, argReplacements] = await Promise.all([
     Promise.all(
       resultCandidates.map(async ({ toolCall, toolResult }) => {
-        const originalResult = toolResult.result;
+        const argsScratchId = `${toolCallArgsScratchPrefix}${toolCall.id}`;
+        const argsNote = formatCompactedArgsNote(argsScratchId);
+        const hadExistingArgsNote = hasCompactedArgsNote(
+          toolResult.result,
+          argsScratchId,
+        );
+        const originalResult = hadExistingArgsNote
+          ? toolResult.result
+            .replace(`\n\n${argsNote}`, "")
+            .replace(argsNote, "")
+          : toolResult.result;
         const isAlreadySpilled = isSpillNotice(originalResult);
         const scratchId = isAlreadySpilled && toolResult.toolCallId
           ? toolResult.toolCallId
@@ -426,11 +581,14 @@ export const compactToolResultsInMemory = async (
         const lineCount = originalResult.split("\n").length;
 
         // Informative memory replacement text
-        const replacementText = [
+        const baseReplacementText = [
           `[Because time has passed, this tool result has been compacted to save space. This is what you remember from this execution:`,
           `Memory TLDR: ${tldr}`,
           `To refresh your memory on the full, raw output of this tool call, you can always read the scratchpad file by invoking \`read_scratch_file\` with the ID: "${scratchId}" (${lineCount} lines, ${originalResult.length} characters). NEVER guess, reconstruct, or fabricate verbatim quotes, transcripts, or omitted details from this summary — call \`read_scratch_file\` first if you need exact text.]`,
         ].join("\n\n");
+        const replacementText = hadExistingArgsNote
+          ? `${baseReplacementText}\n\n${argsNote}`
+          : baseReplacementText;
 
         return {
           id: toolResult.id,
@@ -439,30 +597,48 @@ export const compactToolResultsInMemory = async (
       }),
     ),
     Promise.all(
-      callArgsCandidates.map(async ({ toolCall, serializedArgs }) => {
-        const scratchId = `${toolCallArgsScratchPrefix}${toolCall.id}`;
-        if (!hasSpilledToSetter(setScratch, scratchId)) {
-          await setScratch(scratchId, serializedArgs);
-          markSpilledToSetter(setScratch, scratchId);
-        }
-        const compactedParams = isObject(toolCall.parameters)
-          ? compactParameterRecord(
-            toolCall.parameters,
+      callArgsCandidates.map(
+        async ({
+          toolCall,
+          toolResult,
+          serializedArgs,
+          compactedParams,
+          scratchId,
+        }) => {
+          if (!hasSpilledToSetter(setScratch, scratchId)) {
+            await setScratch(scratchId, serializedArgs);
+            markSpilledToSetter(setScratch, scratchId);
+          }
+          return {
+            toolCallEvent: { ...toolCall, parameters: compactedParams },
+            toolResult,
             scratchId,
-            toolCall.name === runCommandToolName,
-          )
-          : toolCall.parameters;
-        return {
-          id: toolCall.id,
-          event: { ...toolCall, parameters: compactedParams },
-        };
-      }),
+            note: formatCompactedArgsNote(scratchId),
+          };
+        },
+      ),
     ),
   ]);
 
   const replacements = new Map<string, HistoryEvent>();
-  for (const r of [...resultReplacements, ...argReplacements]) {
+  for (const r of resultReplacements) {
     replacements.set(r.id, r.event);
+  }
+  for (
+    const { toolCallEvent, toolResult, scratchId, note } of argReplacements
+  ) {
+    replacements.set(toolCallEvent.id, toolCallEvent);
+    const currentResult = (replacements.get(toolResult.id) ?? toolResult) as
+      & HistoryEvent
+      & { type: "tool_result" };
+    if (!hasCompactedArgsNote(currentResult.result, scratchId)) {
+      replacements.set(toolResult.id, {
+        ...currentResult,
+        result: currentResult.result
+          ? `${currentResult.result}\n\n${note}`
+          : note,
+      });
+    }
   }
 
   return events.map((e) => replacements.get(e.id) ?? e);

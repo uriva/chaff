@@ -18,7 +18,13 @@ import {
 } from "../mod.ts";
 import { injectGeminiToken } from "../src/gemini.ts";
 import { genJsonOverride } from "../src/genJson.ts";
-import { containsCompactedToolCallArgsPlaceholder } from "../src/continuousCompaction.ts";
+import {
+  compactedToolCallArgsMarker,
+  containsCompactedToolCallArgsPlaceholder,
+  findCompactedToolCallArgsPlaceholderPaths,
+  isPlaceholderRejectionToolResult,
+  sanitizeRejectedPlaceholderToolCalls,
+} from "../src/continuousCompaction.ts";
 import { agentDeps } from "../test_helpers.ts";
 
 Deno.test(
@@ -684,5 +690,431 @@ Deno.test(
       errResult.includes("...") && !errResult.includes("&& ls -la"),
       `Expected long shell command preview to be truncated, got: ${errResult}`,
     );
+  },
+);
+
+Deno.test(
+  "compactToolResultsInMemory keeps real opening prefix in tool_call parameters, attaches scratch note to paired tool_result, merges when both compact, and is idempotent",
+  async () => {
+    const now = Date.now();
+    const fortyMinsAgo = now - 40 * 60 * 1000;
+    const scratchStorage = new Map<string, string>();
+    const setScratch = (id: string, content: string): Promise<void> => {
+      scratchStorage.set(id, content);
+      return Promise.resolve();
+    };
+
+    const longPrompt =
+      "Build the quarterly summary report using verified ledger entries and export both tables cleanly. " +
+      "Detailed section instructions follow here. ".repeat(60);
+    const largeObject = Object.fromEntries(
+      Array.from({ length: 30 }, (_, i) => [`field_${i}`, `value_${i}_data`]),
+    );
+    const largeArray = Array.from(
+      { length: 40 },
+      (_, i) => `item-entry-number-${i}`,
+    );
+    const largeResult = "output line with verification status ok\n".repeat(120);
+
+    const events: HistoryEvent[] = [
+      {
+        id: "call-short-res",
+        type: "tool_call",
+        isOwn: true,
+        name: "run_in_new_thread",
+        parameters: {
+          mode: "strict",
+          prompt: longPrompt,
+          config: largeObject,
+          tags: largeArray,
+        },
+        timestamp: fortyMinsAgo,
+      },
+      {
+        id: "res-short-res",
+        type: "tool_result",
+        isOwn: true,
+        toolCallId: "call-short-res",
+        result: "Spawned child thread ok.",
+        timestamp: fortyMinsAgo + 1_000,
+      },
+      {
+        id: "call-both-large",
+        type: "tool_call",
+        isOwn: true,
+        name: "run_in_new_thread",
+        parameters: {
+          prompt: longPrompt,
+        },
+        timestamp: fortyMinsAgo + 2_000,
+      },
+      {
+        id: "res-both-large",
+        type: "tool_result",
+        isOwn: true,
+        toolCallId: "call-both-large",
+        result: largeResult,
+        timestamp: fortyMinsAgo + 3_000,
+      },
+      {
+        id: "reply-1",
+        type: "own_utterance",
+        isOwn: true,
+        text: "Finished both calls.",
+        timestamp: fortyMinsAgo + 4_000,
+      },
+    ];
+
+    const compacted = await compactToolResultsInMemory(events, { setScratch });
+
+    const shortCall = compacted.find(
+      (e): e is Extract<HistoryEvent, { type: "tool_call" }> =>
+        e.type === "tool_call" && e.id === "call-short-res",
+    );
+    const shortRes = compacted.find(
+      (e): e is Extract<HistoryEvent, { type: "tool_result" }> =>
+        e.type === "tool_result" && e.id === "res-short-res",
+    );
+    assert(shortCall && shortRes);
+
+    const shortParams = shortCall.parameters as Record<string, unknown>;
+    assertEquals(shortParams.mode, "strict");
+    assert(typeof shortParams.prompt === "string");
+    assert(
+      shortParams.prompt.startsWith("Build the quarterly summary report"),
+      "Compacted string parameter must preserve its real opening prefix",
+    );
+    assert(shortParams.prompt.endsWith("…"));
+    assert(
+      !JSON.stringify(shortParams).includes(compactedToolCallArgsMarker),
+      "Compacted tool_call parameters must never contain [Compacted argument",
+    );
+    assertEquals(shortParams.config, {
+      _truncatedChars: JSON.stringify(largeObject).length,
+    });
+    assert(
+      Array.isArray(shortParams.tags) &&
+        shortParams.tags.length === 1 &&
+        typeof shortParams.tags[0] === "string" &&
+        shortParams.tags[0].endsWith("…"),
+      "Oversized array parameter must compact cleanly without placeholder marker",
+    );
+    assert(
+      shortRes.result.includes("Spawned child thread ok.") &&
+        shortRes.result.includes('read_scratch_file("args-call-short-res")'),
+      `Expected paired short tool_result to include scratch retrieval note, got: ${shortRes.result}`,
+    );
+    assert(
+      scratchStorage.get("args-call-short-res")?.includes(longPrompt),
+      "Full original arguments must be saved to scratchpad under args-<id>",
+    );
+
+    const bothCall = compacted.find(
+      (e): e is Extract<HistoryEvent, { type: "tool_call" }> =>
+        e.type === "tool_call" && e.id === "call-both-large",
+    );
+    const bothRes = compacted.find(
+      (e): e is Extract<HistoryEvent, { type: "tool_result" }> =>
+        e.type === "tool_result" && e.id === "res-both-large",
+    );
+    assert(bothCall && bothRes);
+    assert(
+      !JSON.stringify(bothCall.parameters).includes(
+        compactedToolCallArgsMarker,
+      ),
+    );
+    assert(
+      bothRes.result.includes(
+        "Because time has passed, this tool result has been compacted",
+      ) &&
+        bothRes.result.includes('read_scratch_file("args-call-both-large")'),
+      `Expected merged compacted tool_result to contain both result compaction summary and args scratch note, got: ${bothRes.result}`,
+    );
+
+    const compactedTwice = await compactToolResultsInMemory(compacted, {
+      setScratch,
+    });
+    assertEquals(
+      compactedTwice,
+      compacted,
+      "compactToolResultsInMemory must be idempotent on already-compacted events",
+    );
+  },
+);
+
+Deno.test(
+  "projectHistoryToModelContext drops prior-turn rejected placeholder pairs and sanitizes active-turn rejected placeholder arguments",
+  async () => {
+    const base = Date.now() - 120_000;
+    const activeTurnStartedAt = base + 60_000;
+
+    const rawHistory: HistoryEvent[] = [
+      {
+        id: "u-prior",
+        type: "participant_utterance",
+        isOwn: false,
+        name: "user",
+        text: "Run the prior batch job.",
+        timestamp: base,
+      },
+      {
+        id: "call-prior-bad",
+        type: "tool_call",
+        isOwn: true,
+        name: "run_in_new_thread",
+        parameters: {
+          prompt:
+            '[Compacted argument (3729 chars — omitted from history; inspect original via read_scratch_file("args-call_old"))]',
+        },
+        timestamp: base + 1_000,
+      },
+      {
+        id: "res-prior-bad",
+        type: "tool_result",
+        isOwn: true,
+        toolCallId: "call-prior-bad",
+        result:
+          'Error: Tool arguments contain a history-compaction placeholder ("[Compacted argument ...]"). Re-emit the tool call.',
+        timestamp: base + 2_000,
+      },
+      {
+        id: "reply-prior",
+        type: "own_utterance",
+        isOwn: true,
+        text: "Prior turn finished.",
+        timestamp: base + 3_000,
+      },
+      {
+        id: "u-active",
+        type: "participant_utterance",
+        isOwn: false,
+        name: "user",
+        text: "Now delegate the follow-up job.",
+        timestamp: activeTurnStartedAt,
+      },
+      {
+        id: "call-active-bad",
+        type: "tool_call",
+        isOwn: true,
+        name: "run_in_new_thread",
+        parameters: {
+          target: "worker-b",
+          prompt:
+            '[Compacted argument (3729 chars — omitted from history; inspect original via read_scratch_file("args-call_cur"))]',
+        },
+        modelMetadata: { thoughtSignature: "sig-active-retry" },
+        timestamp: activeTurnStartedAt + 1_000,
+      },
+      {
+        id: "res-active-bad",
+        type: "tool_result",
+        isOwn: true,
+        toolCallId: "call-active-bad",
+        result:
+          'Error: Tool call rejected because YOUR call literally passed a history-compaction placeholder in "prompt". The runtime did NOT compact your new call.',
+        timestamp: activeTurnStartedAt + 2_000,
+      },
+    ];
+
+    const projected = await projectHistoryToModelContext({
+      rawHistory,
+      activeTurnStartedAt,
+    });
+
+    assertEquals(
+      projected.find((e) => e.id === "call-prior-bad"),
+      undefined,
+      "Prior-turn rejected placeholder tool_call must be dropped from projected history",
+    );
+    assertEquals(
+      projected.find((e) => e.id === "res-prior-bad"),
+      undefined,
+      "Prior-turn rejected placeholder tool_result must be dropped from projected history",
+    );
+
+    const activeCall = projected.find(
+      (e): e is Extract<HistoryEvent, { type: "tool_call" }> =>
+        e.type === "tool_call" && e.id === "call-active-bad",
+    );
+    const activeRes = projected.find(
+      (e): e is Extract<HistoryEvent, { type: "tool_result" }> =>
+        e.type === "tool_result" && e.id === "res-active-bad",
+    );
+    assert(activeCall && activeRes);
+    assertEquals(activeCall.parameters, {
+      target: "worker-b",
+      prompt: "(invalid placeholder omitted — rejected by validator)",
+    });
+    assertEquals(activeCall.modelMetadata, {
+      thoughtSignature: "sig-active-retry",
+    });
+    assert(
+      activeRes.result.includes(
+        "YOUR call literally passed a history-compaction placeholder",
+      ),
+      "Active-turn rejection tool_result must remain visible so the model knows why it was rejected",
+    );
+
+    assertEquals(
+      sanitizeRejectedPlaceholderToolCalls(projected, activeTurnStartedAt),
+      projected,
+      "sanitizeRejectedPlaceholderToolCalls must be idempotent",
+    );
+  },
+);
+
+Deno.test(
+  "runAgent placeholder rejection names offending parameter, omits literal marker, and sanitizes rejected call args before step 2 succeeds",
+  async () => {
+    const history: HistoryEvent[] = [
+      participantUtteranceTurn({
+        name: "user",
+        text: "Delegate the release check to a worker thread.",
+      }),
+    ];
+
+    const invokedPrompts: string[] = [];
+    const delegateTool = tool({
+      name: "run_in_new_thread",
+      description: "Delegate a task to a child thread",
+      parameters: z.object({
+        target: z.string(),
+        prompt: z.string(),
+      }),
+      handler: ({ prompt }) => {
+        invokedPrompts.push(prompt);
+        return Promise.resolve(`Delegated (${prompt.length} chars)`);
+      },
+    });
+
+    const seenHistories: HistoryEvent[][] = [];
+    const state = { step: 0 };
+
+    await pipe(
+      injectCallModel((receivedHistory) => {
+        seenHistories.push(JSON.parse(JSON.stringify(receivedHistory)));
+        state.step++;
+        if (state.step === 1) {
+          return Promise.resolve([
+            toolUseTurn({
+              id: "call-placeholder-attempt",
+              name: "run_in_new_thread",
+              args: {
+                target: "release-worker",
+                prompt:
+                  '[Compacted argument (3729 chars — omitted from history; inspect original via read_scratch_file("args-call_hallucinated"))]',
+              },
+            }),
+          ]);
+        }
+        if (state.step === 2) {
+          return Promise.resolve([
+            toolUseTurn({
+              id: "call-clean-retry",
+              name: "run_in_new_thread",
+              args: {
+                target: "release-worker",
+                prompt: "Verify checksums and publish release notes.",
+              },
+            }),
+          ]);
+        }
+        return Promise.resolve([
+          ownUtteranceTurn("Release check delegated cleanly."),
+        ]);
+      }),
+      agentDeps(history),
+    )(() =>
+      runAgent({
+        provider: "moonshot",
+        maxIterations: 6,
+        tools: [delegateTool],
+        skills: [],
+        prompt: "You are a helpful coordinator.",
+        timezoneIANA: "UTC",
+      })
+    )();
+
+    assertEquals(invokedPrompts, [
+      "Verify checksums and publish release notes.",
+    ]);
+
+    const step2History = seenHistories[1] ?? [];
+    const rejectedCallInStep2 = step2History.find(
+      (e): e is Extract<HistoryEvent, { type: "tool_call" }> =>
+        e.type === "tool_call" && e.id === "call-placeholder-attempt",
+    );
+    const rejectionResultInStep2 = step2History.find(
+      (e): e is Extract<HistoryEvent, { type: "tool_result" }> =>
+        e.type === "tool_result" &&
+        e.toolCallId === "call-placeholder-attempt",
+    );
+    assert(rejectedCallInStep2 && rejectionResultInStep2);
+
+    assertEquals(rejectedCallInStep2.parameters, {
+      target: "release-worker",
+      prompt: "(invalid placeholder omitted — rejected by validator)",
+    });
+    assert(
+      !JSON.stringify(rejectedCallInStep2.parameters).includes(
+        compactedToolCallArgsMarker,
+      ),
+      "Step 2 history must not echo [Compacted argument in rejected tool_call parameters",
+    );
+    assert(
+      rejectionResultInStep2.result.includes('"prompt"'),
+      `Expected rejection error to name offending parameter "prompt", got: ${rejectionResultInStep2.result}`,
+    );
+    assert(
+      rejectionResultInStep2.result.includes("history-compaction placeholder"),
+      "Rejection error must retain history-compaction placeholder phrasing",
+    );
+    assert(
+      !rejectionResultInStep2.result.includes(compactedToolCallArgsMarker),
+      `Rejection error must not echo literal ${compactedToolCallArgsMarker}, got: ${rejectionResultInStep2.result}`,
+    );
+    assert(isPlaceholderRejectionToolResult(rejectionResultInStep2.result));
+  },
+);
+
+Deno.test(
+  "findCompactedToolCallArgsPlaceholderPaths reports dotted paths and isPlaceholderRejectionToolResult recognizes legacy and new errors",
+  () => {
+    assertEquals(
+      findCompactedToolCallArgsPlaceholderPaths({
+        prompt: "[Compacted argument (500 chars — omitted from history)]",
+      }),
+      ["prompt"],
+    );
+    assertEquals(
+      findCompactedToolCallArgsPlaceholderPaths({
+        command: "delegate/run",
+        params: {
+          mode: "fast",
+          prompt: "[Compacted argument (500 chars — omitted from history)]",
+          items: [
+            "clean",
+            "[Compacted argument (100 chars — omitted from history)]",
+          ],
+        },
+      }),
+      ["params.prompt", "params.items[1]"],
+    );
+    assertEquals(
+      findCompactedToolCallArgsPlaceholderPaths({ prompt: "normal text" }),
+      [],
+    );
+    assert(
+      isPlaceholderRejectionToolResult(
+        "Error: Tool arguments contain a history-compaction placeholder.",
+      ),
+    );
+    assert(
+      isPlaceholderRejectionToolResult(
+        'Error: Tool call rejected because YOUR call literally passed a history-compaction placeholder in "prompt".',
+      ),
+    );
+    assert(!isPlaceholderRejectionToolResult("Command succeeded."));
+    assert(!isPlaceholderRejectionToolResult(undefined));
   },
 );

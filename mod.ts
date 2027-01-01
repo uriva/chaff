@@ -391,9 +391,15 @@ export {
   summarizeSegmentToHistoryEvent,
 } from "./src/compaction.ts";
 export {
+  compactedToolCallArgsMarker,
   compactToolResultsInMemory,
+  containsCompactedToolCallArgsPlaceholder,
   defaultDeterministicTLDR,
+  findCompactedToolCallArgsPlaceholderPaths,
   getSpillThreshold,
+  isCompactedToolCallArgsPlaceholderString,
+  isPlaceholderRejectionToolResult,
+  sanitizeRejectedPlaceholderToolCalls,
 } from "./src/continuousCompaction.ts";
 export { createDuplexPair, type DuplexMessage } from "./src/duplex.ts";
 export {
