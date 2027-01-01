@@ -545,6 +545,14 @@ export {
   type ScoreDecisionQuestion,
 } from "./src/decisionModel.ts";
 export {
+  type BooleanDecisionFallbackArgs,
+  booleanDecisionFallbackSchema,
+  type BooleanDecisionInput,
+  type BooleanDecisionResult,
+  defaultBooleanDecisionThreshold,
+  evaluateBooleanDecision,
+} from "./src/booleanDecision.ts";
+export {
   decideWithReasoningOnPositive,
   type DecideWithReasoningOpts,
   geminiGenJson,
