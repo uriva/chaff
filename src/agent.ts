@@ -28,6 +28,9 @@ import { searchPastHistoryToolRaw } from "./historySearch.ts";
 import {
   compactToolResultsInMemory,
   containsCompactedToolCallArgsPlaceholder,
+  findCompactedToolCallArgsPlaceholderPaths,
+  placeholderRejectionErrorPrefix,
+  sanitizeRejectedPlaceholderToolCalls,
 } from "./continuousCompaction.ts";
 import {
   cleanActiveMemoryToolName,
@@ -1676,10 +1679,14 @@ async <T extends ZodType>(fc: FunctionCall): Promise<
   const toolCallId = id;
   if (!name) throw new Error("Function call name is missing");
   if (containsCompactedToolCallArgsPlaceholder(args)) {
+    const offendingPaths = findCompactedToolCallArgsPlaceholderPaths(args);
+    const paramClause = offendingPaths.length > 0
+      ? ` in ${offendingPaths.map((p) => `"${p}"`).join(", ")}`
+      : "";
     return {
       toolCallId,
       result:
-        'Error: Tool arguments contain a history-compaction placeholder ("[Compacted argument ...]" or "[Because time has passed, this tool result has been compacted ...]"). Compaction placeholders are display-only markers for past turns in history and are NOT expanded by the runtime. Re-emit the tool call with the actual full argument content (or call read_scratch_file first if you need to inspect a previous argument or result).',
+        `${placeholderRejectionErrorPrefix}${paramClause}. The runtime did NOT compact your new call — you emitted that placeholder string verbatim instead of writing real argument content. Compaction notices are display-only markers for past turns and are never expanded. Retry the tool call now with the actual, complete argument text written out in full (or call ${readScratchFileToolName} first if you need to recover an earlier argument or result from scratch).`,
     };
   }
   let normalizedName = name;
@@ -3670,6 +3677,11 @@ export const projectHistoryToModelContext = async ({
     settledTokenThreshold,
     timezoneIANA,
     onlyUseCachedSummaries,
+  );
+
+  projectedEvents = sanitizeRejectedPlaceholderToolCalls(
+    projectedEvents,
+    activeTurnStartedAt,
   );
 
   if (scratchPad) {
